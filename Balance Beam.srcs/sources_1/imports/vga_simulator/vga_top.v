@@ -8,8 +8,6 @@
 //);
 
 //    wire clk_vga;
-
-//    // --- AUTOMATIC DUAL-TARGET CLOCK GENERATION ---
 //    `ifdef VERILATOR
 //        // In Verilator simulation, pass the high-speed input directly as your clock
 //        assign clk_vga = clk;
@@ -59,9 +57,6 @@
 
 //        // --- Overwrite Graphics Layout Engine ---
 //        case(state)
-//            // ====================================================
-//            // PRINT STR_LOCATION (Row 2)
-//            // ====================================================
 //            4'd0: begin
 //                if (char_idx < 17) begin // 17 characters total
 //                    ext_we   <= 1'b1;
@@ -83,10 +78,6 @@
 //                ext_we <= 1'b0;
 //                state  <= 4'd2;
 //            end
-
-//            // ====================================================
-//            // PRINT STR_SERVO (Row 4)
-//            // ====================================================
 //            4'd2: begin
 //                if (char_idx < 13) begin // 13 characters total
 //                    ext_we   <= 1'b1;
