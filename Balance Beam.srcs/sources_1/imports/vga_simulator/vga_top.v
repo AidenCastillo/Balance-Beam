@@ -447,74 +447,138 @@
 
 
 module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
-input clk100;
-input [15:0] sw;
-output  [7:0] seg;
-output  [7:0] disp;
-output PWM;
-output Trig;
-input Echo;
-//output red1;
-//output TestA1;
+    input clk100;
+    input [15:0] sw;
+    output  [7:0] seg;
+    output  [7:0] disp;
+    output PWM;
+    output Trig;
+    input Echo;
 
-reg [31:0]count;
-reg [3:0] NextState;
-wire [3:0] State;
-reg RTrig;
-reg [31:0] RPeriod;
-wire [31:0] Period;
+    reg [31:0]count;
+    reg [3:0] NextState;
+    wire [3:0] State;
+    reg RTrig;
+    reg [31:0] RPeriod;
+    wire [31:0] Period;
 
-assign State = NextState;
-assign Trig = RTrig;
+    assign State = NextState;
+    assign Trig = RTrig;
 
-initial begin
-NextState <= 4'h0;
-end
-
-
-assign TestA1 = count[19];
-
-PWM_Gen IN105 (clk100,{sw,4'b0000}, PWM);  //Replace the concatination with the PID output
-
-
-always @(posedge clk100) begin //This holds the state machine for the project tick "posedge count[19]"
-    count <= count+1;
-
-    case (State)  // n states
-
-    4'h0:  begin  //Initilize Trig, Interval others
-
-        RTrig = 1'b0;   //Use blocking here
-        RPeriod = 1'b0;
-        count <= 32'h00000000;  //Reset count 
-        
-        NextState = 4'h1;  //Jump to the next state
+    initial begin
+    NextState <= 4'h0;
     end
-    4'h1:  begin
-        if (count < 32'd1_000) begin
-        RTrig <= 1'b1;
-        RPeriod <= 32'h00000000;
+
+    reg [31:0] MIN_DIST_TICKS = 32'd1160;   // Fallback: ~2cm in clock cycles (2 * 580)
+    reg [31:0] MAX_BOUND_TICKS = 32'd33060; // Fallback: ~57cm in clock cycles (57 * 580)
+    reg [31:0] SETPOINT_TICKS  = 32'd17110; // Fallback: ~29.5cm center point
+
+    reg [31:0] calib_timer = 0;
+    reg [3:0]  boot_state = 0;
+    reg [63:0] calib_pwm_output = 64'd150_000; // Center
+    reg        calibration_done = 0;
+
+    reg [63:0] pid_pwm_input = 64'd150_000;
+
+    always @(posedge clk100) begin
+        count <= count + 1;
+
+        case (State)  
+        4'h0:  begin  // Initialize trigger
+            RTrig <= 1'b0;   //Use blocking here
+            count <= 32'h00000000;  //Reset count 
+            NextState <= 4'h1;  //Jump to the next state
         end
         
-        else if ((count >= 32'd1_000) && (count < 32'd6_000_000)) begin 
-        RTrig <= 1'b0;
-        if(Echo == 1) RPeriod <= RPeriod +32'd1;
+        4'h1:  begin
+            if (count < 32'd1_000) begin
+                RTrig <= 1'b1;
+                RPeriod <= 32'h00000000;
+            end
+            else if ((count >= 32'd1_000) && (count < 32'd6_000_000)) begin 
+                RTrig <= 1'b0;
+                if(Echo == 1) RPeriod <= RPeriod + 32'd1;
+            end
+            else begin
+                NextState <= 4'h2;
+            end
         end
         
-        else begin
-        NextState <= 4'h2;
-        end
+        4'h2:  begin // Start up calibration
+            if (!calibration_done) begin
+                calib_timer <= calib_timer + 32'd6_000_000;
+                
+                case(boot_state)
+                    // Tilt beam down towards sensor (Ball rolls close)
+                    4'd0: begin
+                        calib_pwm_output <= 64'd120_000; 
+                        if (calib_timer >= 32'd400_000_000) begin // 4 seconds finished settling
+                            calib_timer <= 0;
+                            boot_state  <= 4'd1;
+                        end
+                    end
+                    
+                    4'd1: begin
+                        // Capture valid minimum measurement tick bounds
+                        if (RPeriod > 32'd50) begin
+                            MIN_DIST_TICKS <= RPeriod + 32'd580; // Add 1cm offset margin
+                        end
+                        calib_timer <= 0;
+                        boot_state  <= 4'd2;
+                    end
+                    
+                    // Tilt beam up away from sensor (Ball rolls to far end)
+                    4'd2: begin
+                        calib_pwm_output <= 64'd180_000; 
+                        if (calib_timer >= 32'd400_000_000) begin // 4 seconds finished settling
+                            calib_timer <= 0;
+                            boot_state  <= 4'd3;
+                        end
+                    end
+                    
+                    4'd3: begin
+                        // Capture valid maximum measurement tick bounds
+                        if (RPeriod > 32'd50) begin
+                            MAX_BOUND_TICKS <= RPeriod - 32'd580; // Subtract 1cm offset margin
+                        end
+                        calib_timer <= 0;
+                        boot_state  <= 4'd4;
+                    end
+
+                    // 3. Mathematical Median Target Resolution
+                    4'd4: begin
+                        SETPOINT_TICKS   <= MIN_DIST_TICKS + ((MAX_BOUND_TICKS - MIN_DIST_TICKS) / 2);
+                        calib_pwm_output <= 64'd150_000; // Level horizontal stance
+                        calib_timer      <= 0;
+                        boot_state       <= 4'd5;
+                    end
+                    
+                    4'd5: begin
+                        if (calib_timer >= 32'd100_000_000) begin // Wait 1 second to stabilize horizontal state
+                            calibration_done <= 1'b1;
+                        end
+                    end
+                endcase
+            end else begin
+                // reset pwm to center
+                pid_pwm_input <= 64'd150_000; 
+            end
+            
+            NextState <= 4'h0;
+        end 
+        
+        default: NextState <= 4'h0;
+        endcase
     end
-    4'h2:  begin
-       NextState <= 4'h0;
-    end 
-    endcase
-  end
-  
-  
-  SSEG IN106 (seg,disp,clk100,RPeriod);
-  
-  
+
+    // Sw[15] manual override
+    wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid_pwm_input;
+    wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_internal_drive;
+
+    PWM_Gen IN105 (clk100, multiplexed_pwm_input, PWM);
+
+    SSEG IN106 (seg, disp, clk100, RPeriod[15:0]);
+
 endmodule
 // ***********************************************************
 
