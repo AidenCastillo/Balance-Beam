@@ -468,7 +468,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
     initial begin
         NextState <= 4'h0;
         last_error <= 33'h0;
-        
+        i_accumulator <= 40'h0;
     end
 
     reg [31:0] MIN_DIST_TICKS = 32'd1160;   // Fallback: ~2cm in clock cycles (2 * 580)
@@ -483,10 +483,14 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
     reg [63:0] pid_pwm_input = 64'd150_000;
 
     wire [31:0] Kp_scaled = 32'd032; // Equivalent to Kp = 0.25 (scaled by 256)
+    wire [31:0] Ki_scaled = 32'd004;
     wire [31:0] Kd_scaled = 32'd032;
     
     reg signed [32:0] error;
     reg signed [64:0] p_term;
+
+    reg signed [39:0] i_accumulator;
+    reg signed [32:0] i_term;
 
     reg signed [64:0] d_term;
     reg signed [32:0] last_error;
@@ -577,11 +581,25 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
                 error <= $signed({1'b0, SETPOINT_TICKS}) - $signed({1'b0, RPeriod});
 
                 p_term <= (error * $signed({1'b0, Kp_scaled})) >>> 8;
+
+                i_accumulator <= i_accumulator + error;
+
+                // Bound check incase of wind up effect
+                if (i_accumulator > $signed(40'd200_000)) begin
+                    i_accumulator <= $signed(40'd200_000);
+                end else if (i_accumulator < $signed(-40'd200_000)) begin
+                    i_accumulator <= $signed(-40'd200_000);
+                end
+
+                i_term <= (i_accumulator * $signed({1'b0, Ki_scaled})) >>> 8;
+
                 // derivative = (error - lastError) / (elapsedTime / 1000.0);
                 // Because dt is constant (6,000,000 clock cycles), division by dt is absorbed into Kd_scaled
                 error_diff <= error - last_error;
                 d_term <= (error_diff * $signed({1'b0, Kd_scaled})) >>> 8;
 
+                // target_pwm <= $signed(65'd150_000) + p_term + i_term + d_term;
+                // Deactivating i_term for now. It causes it to never balance, only loop between both sides
                 target_pwm <= $signed(65'd150_000) + p_term + d_term;
 
                 if (target_pwm > $signed(65'd190_000)) begin
