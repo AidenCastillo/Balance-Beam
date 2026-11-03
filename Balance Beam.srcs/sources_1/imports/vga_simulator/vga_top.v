@@ -466,7 +466,9 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
     assign Trig = RTrig;
 
     initial begin
-    NextState <= 4'h0;
+        NextState <= 4'h0;
+        last_error <= 33'h0;
+        
     end
 
     reg [31:0] MIN_DIST_TICKS = 32'd1160;   // Fallback: ~2cm in clock cycles (2 * 580)
@@ -479,6 +481,18 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
     reg        calibration_done = 0;
 
     reg [63:0] pid_pwm_input = 64'd150_000;
+
+    wire [31:0] Kp_scaled = 32'd032; // Equivalent to Kp = 0.25 (scaled by 256)
+    wire [31:0] Kd_scaled = 32'd032;
+    
+    reg signed [32:0] error;
+    reg signed [64:0] p_term;
+
+    reg signed [64:0] d_term;
+    reg signed [32:0] last_error;
+    reg signed [32:0] error_diff;
+
+    reg signed [64:0] target_pwm;
 
     always @(posedge clk100) begin
         count <= count + 1;
@@ -539,13 +553,13 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
                     4'd3: begin
                         // Capture valid maximum measurement tick bounds
                         if (RPeriod > 32'd50) begin
-                            MAX_BOUND_TICKS <= RPeriod - 32'd580; // Subtract 1cm offset margin
+                            MAX_BOUND_TICKS <= RPeriod - 32'd580;
                         end
                         calib_timer <= 0;
                         boot_state  <= 4'd4;
                     end
 
-                    // 3. Mathematical Median Target Resolution
+                    // Mathematical Median Target Resolution
                     4'd4: begin
                         SETPOINT_TICKS   <= MIN_DIST_TICKS + ((MAX_BOUND_TICKS - MIN_DIST_TICKS) / 2);
                         calib_pwm_output <= 64'd150_000; // Level horizontal stance
@@ -560,8 +574,25 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
                     end
                 endcase
             end else begin
-                // reset pwm to center
-                pid_pwm_input <= 64'd150_000; 
+                error <= $signed({1'b0, SETPOINT_TICKS}) - $signed({1'b0, RPeriod});
+
+                p_term <= (error * $signed({1'b0, Kp_scaled})) >>> 8;
+                // derivative = (error - lastError) / (elapsedTime / 1000.0);
+                // Because dt is constant (6,000,000 clock cycles), division by dt is absorbed into Kd_scaled
+                error_diff <= error - last_error;
+                d_term <= (error_diff * $signed({1'b0, Kd_scaled})) >>> 8;
+
+                target_pwm <= $signed(65'd150_000) + p_term + d_term;
+
+                if (target_pwm > $signed(65'd190_000)) begin
+                    pid_pwm_input <= 64'd190_000;
+                end else if (target_pwm < $signed(65'd110_000)) begin
+                    pid_pwm_input <= 64'd110_000;
+                end else begin
+                    pid_pwm_input <= target_pwm[63:0];
+                end
+
+                last_error <= error;
             end
             
             NextState <= 4'h0;
