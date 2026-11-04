@@ -626,7 +626,8 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
 
     PWM_Gen IN105 (clk100, multiplexed_pwm_input, PWM);
 
-    SSEG IN106 (seg, disp, clk100, RPeriod[15:0]);
+    // Right 4 digits show live distance until the right side is saved
+    SSEG IN106 (seg,disp,clk100,RPeriod);
 
 endmodule
 // ***********************************************************
@@ -661,13 +662,13 @@ endmodule
 
 module SSEG (seg,disp,clk100,BCD);
     input wire clk100;
-    input wire [15:0] BCD;
+    input wire [31:0] BCD;
     output reg [7:0]seg;
     output reg [7:0] disp;
 
     reg [3:0] Location = 0;
-    reg [3:0] Digit;
-    
+    reg [3:0] Digit; // saves the BCD
+
     initial begin
         seg = 8'b00000000;
         disp = 8'b00000000;
@@ -675,39 +676,39 @@ module SSEG (seg,disp,clk100,BCD);
         Digit = 0;
     end
 
-    wire Clk_Multi;
+    wire Clk_Multi; //clock
     CLK100MHZ_divider IN432476(clk100, Clk_Multi);
-    
+
     always@(*) begin
         if(Digit == 4'b0000) seg[6:0] = 7'b1000000; // Make 0 with LEDs
         if(Digit == 4'b0001) seg[6:0] = 7'b1001111; // Make 1 with LEDs
         if(Digit == 4'b0010) seg[6:0] = 7'b0100100; // Make 2 with LEDs
-        if(Digit == 4'b0011) seg[6:0] = 7'b0110000; // Make 3 with LEDs        
+        if(Digit == 4'b0011) seg[6:0] = 7'b0110000; // Make 3 with LEDs
         if(Digit == 4'b0100) seg[6:0] = 7'b0011001; // Make 4 with LEDs
         if(Digit == 4'b0101) seg[6:0] = 7'b0010010; // Make 5 with LEDs
         if(Digit == 4'b0110) seg[6:0] = 7'b0000010; // Make 6 with LEDs
-        if(Digit == 4'b0111) seg[6:0] = 7'b1111000; // Make 7 with LEDs        
+        if(Digit == 4'b0111) seg[6:0] = 7'b1111000; // Make 7 with LEDs
         if(Digit == 4'b1000) seg[6:0] = 7'b0000000; // Make 8 with LEDs
         if(Digit == 4'b1001) seg[6:0] = 7'b0011000; // Make 9 with LEDs
         if(Digit == 4'b1010) seg[6:0] = 7'b0001000; // Make A with LEDs
-        if(Digit == 4'b1011) seg[6:0] = 7'b0000011; // Make b with LEDs        
+        if(Digit == 4'b1011) seg[6:0] = 7'b0000011; // Make b with LEDs
         if(Digit == 4'b1100) seg[6:0] = 7'b1000110; // Make C with LEDs
         if(Digit == 4'b1101) seg[6:0] = 7'b0100001; // Make d with LEDs
         if(Digit == 4'b1110) seg[6:0] = 7'b0000110; // Make E with LEDs
-        if(Digit == 4'b1111) seg[6:0] = 7'b0001110; // Make F with LEDs 
+        if(Digit == 4'b1111) seg[6:0] = 7'b0001110; // Make F with LEDs
     end
-    
+
 always@(posedge Clk_Multi) begin
     Location <= Location + 1;
-    case(Location) 
+    case(Location) // 7- Segment display
         0:  begin
                 disp <= 8'b11111110;
-                {seg[7],Digit} <= {1'b1,BCD[3:0]};          
+                {seg[7],Digit} <= {1'b1,BCD[3:0]};
             end
         1:  begin
                 disp <= 8'b11111101;
                 {seg[7],Digit} <= {1'b1,BCD[7:4]};
-            end 
+            end
         2:  begin
                 disp <= 8'b11111011;
                 {seg[7],Digit} <= {1'b1,BCD[11:8]};
@@ -715,20 +716,24 @@ always@(posedge Clk_Multi) begin
         3:  begin
                 disp <= 8'b11110111;
                 {seg[7],Digit} <= {1'b1,BCD[15:12]};
-            end 
-        4:  begin
-                disp <= 8'b11111111;
+            end
+        4:  begin 
+                disp <= 8'b11101111;
+                {seg[7],Digit} <= {1'b1,BCD[19:16]}; 
             end
         5:  begin
-                disp <= 8'b11111111;
-            end 
+                disp <= 8'b11011111;
+                {seg[7],Digit} <= {1'b1,BCD[23:20]};
+            end
         6:  begin
-                disp <= 8'b11111111;
+                disp <= 8'b10111111;
+                {seg[7],Digit} <= {1'b1,BCD[27:24]};
             end
         7:  begin
-                disp <= 8'b11111111;
+                disp <= 8'b01111111;
+                {seg[7],Digit} <= {1'b1,BCD[31:28]};
                 Location <= 0;
-            end 
+            end
     endcase
 end
 endmodule
