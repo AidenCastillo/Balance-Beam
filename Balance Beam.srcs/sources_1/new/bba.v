@@ -8,7 +8,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
-module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
+module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, UART_TXD, UART_TXD_IN, LED, CPU_RESETN);
     input clk100;
     input [15:0] sw;
     output  [7:0] seg;
@@ -16,6 +16,46 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo);
     output PWM;
     output Trig;
     input Echo;
+    input UART_TXD_IN;
+    output UART_TXD;
+    output reg [7:0] LED;
+    input CPU_RESETN;
+
+    localparam CLKS_PER_BIT = 10417;
+    // UART
+    wire       w_rx_dv;
+    wire [7:0] w_rx_byte;
+    wire       w_tx_active;
+    wire       w_tx_done;
+
+    uart_rx #(
+        .CLKS_PER_BIT(CLKS_PER_BIT)
+    ) u_rx (
+        .i_clk       (clk100),
+        .i_rst_n     (CPU_RESETN),
+        .i_rx_serial (UART_TXD_IN),
+        .o_rx_dv     (w_rx_dv),
+        .o_rx_byte   (w_rx_byte)
+    );
+    uart_tx #(
+        .CLKS_PER_BIT(CLKS_PER_BIT)
+    ) u_tx (
+        .i_clk       (clk100),
+        .i_rst_n     (CPU_RESETN),
+        .i_tx_dv     (w_rx_dv),
+        .i_tx_byte   (w_rx_byte),
+        .o_tx_active (w_tx_active),
+        .o_tx_serial (UART_TXD  ),
+        .o_tx_done   (w_tx_done)
+    );
+
+    always @(posedge clk100 or negedge CPU_RESETN) begin
+        if (!CPU_RESETN) begin
+            LED <= 8'h00;
+        end else if (w_rx_dv) begin
+            LED <= w_rx_byte;
+        end
+    end
 
     reg [31:0]count;
     reg [3:0] NextState;
