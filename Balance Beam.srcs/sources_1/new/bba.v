@@ -78,8 +78,8 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
                         tx_packet <= {
                             8'hAA,                                      // Byte 0: Sync Header
                             {boot_state, calibration_done, 3'b000},     // Byte 1: Status Flags
-                            RPeriod[15:0],                              // Bytes 2-3: Actual Ball Ticks
-                            Modified_TICKS[15:0],                       // Bytes 4-5: Target Setpoint Ticks
+                            RPeriod[18:3],                              // Bytes 2-3: Actual Ball Ticks / 8
+                            Modified_TICKS[18:3],                       // Bytes 4-5: Target Setpoint Ticks / 8
                             pwm_scaled_16                               // Bytes 6-7: Servo PWM / 4
                         };
                         tx_state <= 4'd1;

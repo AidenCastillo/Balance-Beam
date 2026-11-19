@@ -8,7 +8,8 @@ from matplotlib.widgets import Button
 
 UART_PORT = 'COM3'
 UART_BAUD = 9600
-TICKS_PER_CM = 580.0 # Matches Verilog (2cm = 1160 ticks, 57cm = 33060 ticks)
+TICKS_PER_CM = 725.0
+SENSOR_OFFSET_CM = 0.0
 
 try:
     ser = serial.Serial(UART_PORT, UART_BAUD, timeout=0.05)
@@ -164,8 +165,8 @@ def update(frame):
         curr_stage = latest_stage
 
     # Convert 100MHz FPGA ticks to physical units
-    pos_cm = curr_pos_ticks / TICKS_PER_CM
-    target_cm = curr_target_ticks / TICKS_PER_CM
+    pos_cm = (curr_pos_ticks / TICKS_PER_CM) - SENSOR_OFFSET_CM
+    target_cm = (curr_target_ticks / TICKS_PER_CM) - SENSOR_OFFSET_CM
     error_cm = target_cm - pos_cm
     pwm_ms = curr_pwm_ticks / 100000.0  # 100,000 ticks = 1.0 ms; 200,000 ticks = 2.0 ms
 
