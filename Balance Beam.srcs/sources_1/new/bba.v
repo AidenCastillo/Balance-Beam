@@ -200,6 +200,69 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     button_pulse BR (clk100, btnr, btnr_press);
     button_pulse BL (clk100, btnl, btnl_press);
 
+  // High and Low changing increments
+     wire [31:0] Low = MIN_DIST_TICKS  + 32'd5800;
+     wire [31:0] High = MAX_BOUND_TICKS - 32'd5800;
+     
+     //Have an error where ball was stuck when midpoint is changed, need to set recalibration
+     
+     always @(posedge clk100) begin
+     if (reset_pulse || !calibration_done) begin
+            // BTNC pressed or still calibrating: original center target
+            Modified_TICKS <= SETPOINT_TICKS;
+       
+        end // Changes midpoint location by 1cm
+        else if (btnr_press) begin
+            if (Modified_TICKS + 32'd5800 <= High)
+                    Modified_TICKS <= Modified_TICKS +32'd5800;
+                end
+        else if (btnl_press) begin
+            if (Modified_TICKS >= Low + 32'd5800)
+                Modified_TICKS <= Modified_TICKS - 32'd5800;
+        end
+    end
+ 
+    
+    
+    
+    always @(posedge clk100) begin
+        count <= count + 1;
+        
+        //Synchronizer for flip-Flop Echo, 2 will recieve old data with every new change from echo
+        Echo_2 <= Echo_1; 
+        Echo_1 <= Echo;
+        
+
+         case (State)
+        4'h0: begin                       // init trigger
+            RTrig <= 1'b0;
+            count <= 32'h0;
+            NextState <= 4'h1;
+        end
+
+        4'h1: begin                       // trigger + measure echo
+            if (count < 32'd1_000) begin
+                RTrig <= 1'b1;
+                RPeriod <= 32'h0;
+            end
+            else if (count < 32'd6_000_000) begin
+                RTrig <= 1'b0;
+                if (Echo_2 == 1) RPeriod <= RPeriod + 32'd1;
+            end
+            else NextState <= 4'h2;
+        end
+        Prev <= Clear;
+    end
+    
+    wire reset_pulse = Clear & ~Prev;
+    
+    
+    ///---------Moving Ball Center
+    wire btnr_press;
+    wire btnl_press;
+    button_pulse BR (clk100, btnr, btnr_press);
+    button_pulse BL (clk100, btnl, btnl_press);
+
     initial begin
         NextState <= 4'h0;
         last_error <= 33'h0;
