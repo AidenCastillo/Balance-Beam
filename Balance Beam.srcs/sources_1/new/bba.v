@@ -8,7 +8,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
-module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, UART_TXD, UART_TXD_IN, LED, CPU_RESETN);
+module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, UART_TXD, UART_TXD_IN, LED, CPU_RESETN, VGA_R, VGA_G, VGA_B, VGA_HS, VGA_VS);
     input clk100;
     input [15:0] sw;
     output  [7:0] seg;
@@ -20,6 +20,8 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, UART_TXD, UART_TXD_IN, LED, CPU_RES
     output UART_TXD;
     output reg [7:0] LED;
     input CPU_RESETN;
+    output [3:0] VGA_R, VGA_G, VGA_B;
+    output VGA_HS, VGA_VS;
 
     localparam CLKS_PER_BIT = 10417;
     // UART
@@ -111,11 +113,6 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, UART_TXD, UART_TXD_IN, LED, CPU_RES
     assign State = NextState;
     assign Trig = RTrig;
 
-    initial begin
-        NextState <= 4'h0;
-        last_error <= 33'h0;
-        i_accumulator <= 40'h0;
-    end
 
     reg [31:0] MIN_DIST_TICKS = 32'd1160;   // Fallback: ~2cm in clock cycles (2 * 580)
     reg [31:0] MAX_BOUND_TICKS = 32'd33060; // Fallback: ~57cm in clock cycles (57 * 580)
@@ -143,6 +140,58 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, UART_TXD, UART_TXD_IN, LED, CPU_RES
     reg signed [32:0] error_diff;
 
     reg signed [64:0] target_pwm;
+
+    initial begin
+        NextState <= 4'h0;
+        last_error <= 33'h0;
+        i_accumulator <= 40'h0;
+    end
+
+    wire pixel_clk, pixel_locked;
+    clk_wiz_0 pixel_clock (
+        .clk_in1(clk100), .reset(~CPU_RESETN),
+        .clk_out1(pixel_clk), .locked(pixel_locked)
+    );
+    (* ASYNC_REG = "TRUE" *) reg [1:0] video_reset = 2'b11;
+    always @(posedge pixel_clk or negedge pixel_locked) begin
+        if (!pixel_locked)
+            video_reset <= 2'b11;
+        else
+            video_reset <= {video_reset[0], 1'b0};
+    end
+
+    reg [63:0] sample_data = 0;
+    reg sample_request = 0;
+    reg sample_ack = 0;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] ack_sync = 0;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] request_sync = 0;
+    reg [63:0] pixel_sample = 0;
+    reg pixel_sample_valid = 0;
+
+    always @(posedge clk100) begin
+        ack_sync <= {ack_sync[0], sample_ack};
+        if (State == 4'h2 && ack_sync[1] == sample_request) begin
+            sample_data <= {RPeriod, SETPOINT_TICKS};
+            sample_request <= ~sample_request;
+        end
+    end
+
+    always @(posedge pixel_clk) begin
+        request_sync <= {request_sync[0], sample_request};
+        if (request_sync[1] != sample_ack) begin
+            pixel_sample <= sample_data;
+            pixel_sample_valid <= 1'b1;
+            sample_ack <= request_sync[1];
+        end
+    end
+
+    vga_display video (
+        .pixel_clk(pixel_clk), .reset(video_reset[1]),
+        .sample_valid(pixel_sample_valid),
+        .echo_ticks(pixel_sample[63:32]), .target_ticks(pixel_sample[31:0]),
+        .red(VGA_R), .green(VGA_G), .blue(VGA_B),
+        .hsync(VGA_HS), .vsync(VGA_VS)
+    );
 
     always @(posedge clk100) begin
         count <= count + 1;
