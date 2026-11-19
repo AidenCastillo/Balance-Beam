@@ -8,7 +8,7 @@
 //////////////////////////////////////////////////////////////////////////////////
 
 
-module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, CPU_RESETN, VGA_R, VGA_G, VGA_B, VGA_HS, VGA_VS);
+module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD_IN, LED, CPU_RESETN, VGA_R, VGA_G, VGA_B, VGA_HS, VGA_VS);
     input clk100;
     input [15:0] sw;
     output  [7:0] seg;
@@ -17,6 +17,8 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, C
     output Trig;
     input Echo;
     input btnc;
+    input btnl;
+    input btnr;
     input UART_TXD_IN;
     output UART_TXD;
     output reg [7:0] LED;
@@ -114,23 +116,24 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, C
     assign State = NextState;
     assign Trig = RTrig;
 
-
-    reg [31:0] MIN_DIST_TICKS = 32'd11600;   // Fallback: ~2cm in clock cycles (2 * 5800) (TICKS were measured  by another an extra10)
+   
+// Echo timing is 58us / 10ns = 5800 Ticks = 1cm
+    reg [31:0] MIN_DIST_TICKS = 32'd11600;   // Fallback: ~2cm in clock cycles (2 * 5800) (TICKS were measured  by another an extra 10)
     reg [31:0] MAX_BOUND_TICKS = 32'd330600; // Fallback: ~57cm in clock cycles (57 * 5800)
     localparam [31:0] SETPOINT_TICKS  = 32'd171100; // Fallback: ~29.5cm center point (Needs to not change as it is the main center point value)
+    
+     reg [31:0] Modified_TICKS = SETPOINT_TICKS;
     
     
     //Echo sync
     reg Echo_1, Echo_2;
-    //Reading Checker: Max distance to be measure at 
-    parameter [31:0] MIN =  32'd5800; //0cm minimum range
+    //Reading Checker: Max and MIN distance to be measure at 
+    parameter [31:0] MIN =  32'd5800; //~0cm minimum range
     parameter [31:0] MAX = 32'd350000;// 60cm MAX range
     
     reg [7:0] Row_counter = 8'd10; // Amount of movement needed to set the ball midpoint
     reg center = 0; // ball Midpoint
     reg [7:0] Row = 0;
-    
-    
     
     
 
@@ -143,7 +146,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, C
 
     wire [31:0] Kp_scaled = 32'd030; // Equivalent to Kp = 0.25 (scaled by 256)
     wire [31:0] Ki_scaled = 32'd004;
-    wire [31:0] Kd_scaled = 32'd090;
+    wire [31:0] Kd_scaled = 32'd090; // incremented kd to not let ball overshoot (Still updating values, temporary fix) 
     
     reg signed [32:0] error;
     reg signed [64:0] p_term;
@@ -179,7 +182,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, C
         if (button_2 == Clear) debounce <= 0;
         else begin
             debounce <= debounce + 1;
-            if (debounce == 20'd1_000_000) begin   // ~10 ms stable
+            if (debounce == 20'd1_000_000) begin   // ~10 ms 
                 Clear <= button_2;
                 debounce <= 0;
             end
@@ -190,8 +193,11 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, C
     wire reset_pulse = Clear & ~Prev;
     
     
-    
-    
+    ///---------Moving Ball Center
+    wire btnr_press;
+    wire btnl_press;
+    button_pulse BR (clk100, btnr, btnr_press);
+    button_pulse BL (clk100, btnl, btnl_press);
 
     initial begin
         NextState <= 4'h0;
@@ -245,10 +251,35 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, C
         .hsync(VGA_HS), .vsync(VGA_VS)
     );
 
+  // High and Low changing increments
+     wire [31:0] Low = MIN_DIST_TICKS  + 32'd5800;
+     wire [31:0] High = MAX_BOUND_TICKS - 32'd5800;
+     
+     //Have an error where ball was stuck when midpoint is changed, need to set recalibration
+     
+     always @(posedge clk100) begin
+     if (reset_pulse || !calibration_done) begin
+            // BTNC pressed or still calibrating: original center target
+            Modified_TICKS <= SETPOINT_TICKS;
+       
+        end // Changes midpoint location by 1cm
+        else if (btnr_press) begin
+            if (Modified_TICKS + 32'd5800 <= High)
+                    Modified_TICKS <= Modified_TICKS +32'd5800;
+                end
+        else if (btnl_press) begin
+            if (Modified_TICKS >= Low + 32'd5800)
+                Modified_TICKS <= Modified_TICKS - 32'd5800;
+        end
+    end
+ 
+    
+    
+    
     always @(posedge clk100) begin
         count <= count + 1;
         
-        //Synchronizer for flip-Flop, 2 will recieve old data with every new change from echo
+        //Synchronizer for flip-Flop Echo, 2 will recieve old data with every new change from echo
         Echo_2 <= Echo_1; 
         Echo_1 <= Echo;
         
@@ -308,13 +339,13 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, C
             end
             else NextState <= 4'h3;
       
-        // ---- Extra cases to keep the ball to be constantly measuring----
+        // ---- Extra cases to keep the ball to be measuring----
         4'h3: begin                       // error = setpoint - position
             if (RPeriod > MIN && RPeriod < MAX) begin
-                error <= $signed({1'b0, SETPOINT_TICKS}) - $signed({1'b0, RPeriod});
+                error <= $signed({1'b0, Modified_TICKS}) - $signed({1'b0, RPeriod});
                 NextState <= 4'h4;
             end
-            else NextState <= 4'h0;       // bad reading: skip, re-measure
+            else NextState <= 4'h0;       // Error:re-measure entirely
         end
 
         4'h4: begin
@@ -334,7 +365,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, C
             NextState  <= 4'h7;
         end
 
-        4'h7: begin                       // clamp, remember error, check center
+        4'h7: begin                       // clamp, remember error, check center(updated clamp)
             if (target_pwm > $signed(65'd160_000))      pid_pwm_input <= 64'd160_000;
             else if (target_pwm < $signed(65'd140_000)) pid_pwm_input <= 64'd140_000;
             else                                        pid_pwm_input <= target_pwm[63:0];
@@ -347,12 +378,12 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, C
             else Row <= 0;
             center <= (Row >= Row_counter);
 
-            NextState <= 4'h0;            // go measure again
+            NextState <= 4'h0;            // measure again
         end
 
         default: NextState <= 4'h0;
         endcase
-        
+        //Resets entire ball location along with the changed values
         if (reset_pulse) begin
             NextState        <= 4'h0;
             count            <= 32'h0;
@@ -373,9 +404,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, UART_TXD, UART_TXD_IN, LED, C
             Row              <= 8'd0;
             center           <= 1'b0;
         end
-        
-        
-        
+         
         
     end
 
@@ -383,48 +412,56 @@ wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid
 wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_internal_drive;
 
 
-// Angle Degree Converter
-// Real value = 1180 * (beam degrees / servo degrees). Display show 54.1, so calculated the differece between the values
+
+
+
+
+//              Angle-Degree Converter
+// Real value = 1180 * (beam degrees / servo degrees). Display show 54.1 at beginning, so calculated the differece between the values, may be incorrect or need to fix.
     localparam signed [15:0] Angle_Calibration = 16'sd982;
 
-    // ---- Position: latch only complete, valid echo readings (stops flicker) ----
-    reg [31:0] dist_ticks = 32'd0;
+    //Position: latch only complete, valid echo reading
+    reg [31:0] distance_ticks = 32'd0;
     always @(posedge clk100)
         if (State == 4'h2 && RPeriod > MIN && RPeriod < MAX)
-            dist_ticks <= RPeriod;
+            distance_ticks <= RPeriod;
 
-    // 5800 ticks = 1 cm (58 us/cm at 100 MHz), so mm = ticks/580 ~ (ticks*7232)>>22
-    wire [31:0] pos_prod = dist_ticks[18:0] * 13'd7232;
-    reg  [13:0] pos_mm = 14'd0;
+    //  mm = ticks/580 ~ (ticks*7232) Shifts >>22
+    wire [31:0] tick_mm = distance_ticks[18:0] * 13'd7232;
+    reg  [13:0] dist_mm = 14'd0; //ball distance in milimeters
     always @(posedge clk100)
-        pos_mm <= pos_prod >> 22;
+        dist_mm <= tick_mm >> 22;
 
-    // ---- Angle: derived from the PWM actually being sent (after PWM_Gen's clamp) ----
+    // Angle: derived from the PWM (after PWM clamp)
     wire [31:0] drive   = multiplexed_pwm_input[31:0];
     wire [31:0] drive_c = (drive < 32'd100_000) ? 32'd100_000 :
                           (drive > 32'd200_000) ? 32'd200_000 : drive;
 
-    wire signed [18:0] ang_diff = $signed({1'b0, drive_c[17:0]}) - 19'sd150_000;
+    wire signed [18:0] angle_diff = $signed({1'b0, drive_c[17:0]}) - 19'sd150_000;
 
-    reg signed [34:0] angle = 35'sd0;      // signed tenths of a degree
+    reg signed [34:0] angle = 35'sd0;      // signed degit to tenths of the degree
     reg        [13:0] angle_magnitude = 14'd0;
     reg               angle_signed = 1'b0;
     always @(posedge clk100) begin
-        angle   <= (ang_diff * Angle_Calibration) >>> 16;
+        angle   <= (angle_diff * Angle_Calibration) >>> 16;
         angle_signed <= angle[34];
         angle_magnitude <= angle[34] ? -angle[13:0] : angle[13:0];
     end
 
-    // ---- Binary to BCD ----
+    //    Binary to BCD
     wire [15:0] pos_bcd, angle_bcd;
-    bin2bcd_seq B1 (clk100, pos_mm,  pos_bcd);
+    bin2bcd_seq B1 (clk100, dist_mm,  pos_bcd);
     bin2bcd_seq B2 (clk100, angle_magnitude, angle_bcd);
 
-    // Left 4 digits: [sign][tens][ones][tenths] -> "-12.5"
-    // Right 4 digits: mm shown as cm with one decimal -> "029.5"
-    // sign nibble: E = '-', F = blank (see SSEG below)
-    wire [3:0]  signed_nib = angle_signed ? 4'hE : 4'hF;
-    wire [31:0] disp_word = {signed_nib, angle_bcd[11:0], pos_bcd};
+    // Left 4 digits: sign, tens, ones, tenths -> -12.5
+    // Right 4 digits: mm shown as cm with one decimal -> 29.5 cm
+    // sign nib: E = '-', F = blank
+    wire [3:0]  signed_digit = angle_signed ? 4'hE : 4'hF;
+    wire [31:0] display_num = {signed_digit, angle_bcd[11:0], pos_bcd};
+
+
+
+
 
 
 
@@ -432,12 +469,13 @@ wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_inte
 
     PWM_Gen IN105 (clk100, multiplexed_pwm_input, PWM);
 
+//DP_MASK adds the decimal point for degrees
     // Left 4 digits show angle, Right 4 shows position 
-    SSEG #(.DP_MASK(8'b0010_0010)) IN106 (seg,disp,clk100,disp_word);
+    SSEG #(.DP_MASK(8'b0010_0010)) IN106 (seg,disp,clk100,display_num);
         
 
 endmodule
-// ***********************************************************
+
 
 
 
@@ -457,10 +495,10 @@ module PWM_Gen(clk100, Input, PWM_Pulse);
     
     always@(posedge clk100) begin
         Count <= Count + 64'd1;
-        if(Count == 64'd600_000) Count <= 64'd0000000;  // ***Changed to 6ms period
+        if(Count == 64'd600_000) Count <= 64'd0000000;  //6ms period
     end
 
-    //Limits PWM output to range of 1ms to 2ms = useful range
+    //Limits PWM output to a range: 1ms-2ms 
     assign RInput = (Input < 64'd100_000)? 64'd100_000:((Input > 64'd200_000)? 64'd200_000:Input);  
                
     always@(*) begin
@@ -470,7 +508,11 @@ module PWM_Gen(clk100, Input, PWM_Pulse);
 endmodule
 
 
-// Sequential binary-to-BCD (double dabble), one shift per clock
+
+
+
+//Added Algorithm
+// Sequential binary-to-BCD, double dabble algorithm
 module bin2bcd_seq(clk, bin, bcd);
     input clk;
     input [13:0] bin;
@@ -480,7 +522,7 @@ module bin2bcd_seq(clk, bin, bcd);
     reg [13:0] shift = 0;
     reg [15:0] acc = 0;
 
-    // add-3 to any nibble >= 5
+    // add-3 >= 5
     wire [15:0] adj = {
         (acc[15:12] >= 5) ? acc[15:12] + 4'd3 : acc[15:12],
         (acc[11:8]  >= 5) ? acc[11:8]  + 4'd3 : acc[11:8],
@@ -499,6 +541,10 @@ module bin2bcd_seq(clk, bin, bcd);
     end
 endmodule
 
+
+
+
+
 module SSEG (seg,disp,clk100,BCD);
     input wire clk100;
     input wire [31:0] BCD;
@@ -516,8 +562,8 @@ module SSEG (seg,disp,clk100,BCD);
     end
 
     wire Clk_Multi; //clock
-    CLK100MHZ_divider IN432476(clk100, Clk_Multi);
-
+    CLK100MHZ_divider IN104(clk100, Clk_Multi);
+//changed to case statement
     always@(*) begin
         case (Digit)
             4'h0: seg[6:0] = 7'b1000000;
@@ -544,12 +590,12 @@ always @(posedge Clk_Multi) begin
 endmodule
 
 
-// ************************************************************************
-module CLK100MHZ_divider(clk100, New_Clock);//New_Clock = 100M/10,000 = 10KHz
-    input wire clk100;      // Input clock signal
-    output reg New_Clock;         // Divided clock output
+// Clock Divider
+module CLK100MHZ_divider(clk100, New_Clock);
+    input wire clk100;      
+    output reg New_Clock;     
     
-    reg [31:0] count = 32'b00000000; // [31:0] is large enough to hold any value
+    reg [31:0] count = 32'b00000000; 
 
     initial begin
         New_Clock = 0;
@@ -564,5 +610,31 @@ module CLK100MHZ_divider(clk100, New_Clock);//New_Clock = 100M/10,000 = 10KHz
         end 
     end
 endmodule
-// ***********************************************************
 
+
+
+
+
+// Button Press: Sends signal to clk when its pressed
+module button_pulse(clk100, button, pulse);
+    input clk100, button;
+    output pulse;
+    reg seq_1 = 0, seq_2 = 0, clean = 0, prev = 0;
+    reg [19:0] count = 0;
+
+    always @(posedge clk100) begin
+        seq_1 <= button;
+        seq_2 <= seq_1;
+        if (seq_2 == clean) count <= 0;
+        else begin
+            count <= count + 1;
+            if (count == 20'd1_000_000) begin   // ~10 ms stable
+                clean <= seq_2;
+                count <= 0;
+            end
+        end
+        prev <= clean;
+    end
+
+    assign pulse = clean & ~prev;
+endmodule
