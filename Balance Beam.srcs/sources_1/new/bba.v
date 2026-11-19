@@ -37,23 +37,67 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, UART_TXD, UART_TXD_IN, LED, CPU_RES
         .o_rx_dv     (w_rx_dv),
         .o_rx_byte   (w_rx_byte)
     );
+
+    // (Streams 8-Byte Frame every 60ms / 16.6 Hz
+    reg        r_tx_dv   = 1'b0;
+    reg [7:0]  r_tx_byte = 8'h00;
+    reg [3:0]  tx_state  = 4'd0;
+    reg [63:0] tx_packet = 64'd0;
+
     uart_tx #(
         .CLKS_PER_BIT(CLKS_PER_BIT)
     ) u_tx (
         .i_clk       (clk100),
         .i_rst_n     (CPU_RESETN),
-        .i_tx_dv     (w_rx_dv),
-        .i_tx_byte   (w_rx_byte),
+        .i_tx_dv     (r_tx_dv),
+        .i_tx_byte   (r_tx_byte),
         .o_tx_active (w_tx_active),
-        .o_tx_serial (UART_TXD  ),
+        .o_tx_serial (UART_TXD),
         .o_tx_done   (w_tx_done)
     );
 
+    // Scale 100k-200k PWM down by 4 (>> 2) so it fits in 16 bits (25,000 - 50,000)
+    wire [15:0] pwm_scaled_16 = multiplexed_pwm_input[17:2];
+
     always @(posedge clk100 or negedge CPU_RESETN) begin
         if (!CPU_RESETN) begin
-            LED <= 8'h00;
-        end else if (w_rx_dv) begin
-            LED <= w_rx_byte;
+            tx_state <= 4'd0;
+            r_tx_dv  <= 1'b0;
+        end else begin
+            r_tx_dv <= 1'b0; // Default pulse low
+
+            case (tx_state)
+                4'd0: begin
+                    if (State == 4'h2 && !w_tx_active) begin
+                        tx_packet <= {
+                            8'hAA,                                      // Byte 0: Sync Header
+                            {boot_state, calibration_done, 3'b000},     // Byte 1: Status Flags
+                            RPeriod[15:0],                              // Bytes 2-3: Actual Ball Ticks
+                            SETPOINT_TICKS[15:0],                       // Bytes 4-5: Target Setpoint Ticks
+                            pwm_scaled_16                               // Bytes 6-7: Servo PWM / 4
+                        };
+                        tx_state <= 4'd1;
+                    end
+                end
+
+                4'd1, 4'd2, 4'd3, 4'd4, 4'd5, 4'd6, 4'd7, 4'd8: begin
+                    if (!w_tx_active && !r_tx_dv) begin
+                        r_tx_byte <= tx_packet[63:56];
+                        r_tx_dv   <= 1'b1;
+                        tx_packet <= {tx_packet[55:0], 8'h00};
+                        tx_state  <= tx_state + 4'd1;
+                    end
+                end
+
+                4'd9: begin
+                    // Wait for final byte to finish before returning to idle
+                    if (w_tx_done) begin
+                        tx_state <= 4'd0;
+                    end
+                end
+
+                default: tx_state <= 4'd0;
+            endcase
         end
     end
 
