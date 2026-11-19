@@ -1,7 +1,5 @@
 `timescale 1ns / 1ps
 
-// `include "bcd_utils.vh"
-
 module vga_display #(
     parameter BANNER = "GROUP 17 : KAMERON T : AIDEN C : LIZETH R : MARCO G : SYED M"
 )(
@@ -13,6 +11,7 @@ module vga_display #(
     output reg [3:0] red, green, blue,
     output reg hsync, vsync
 );
+    `include "bcd_utils.vh"
     localparam BANNER_CHARS = $bits(BANNER) / 8;
     localparam BANNER_PIXELS = BANNER_CHARS * 8;
 

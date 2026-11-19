@@ -7,8 +7,6 @@
 
 //////////////////////////////////////////////////////////////////////////////////
 
-`include "bcd_utils.vh"
-
 module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD_IN, LED, CPU_RESETN, VGA_R, VGA_G, VGA_B, VGA_HS, VGA_VS);
     input clk100;
     input [15:0] sw;
@@ -26,6 +24,8 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     input CPU_RESETN;
     output [3:0] VGA_R, VGA_G, VGA_B;
     output VGA_HS, VGA_VS;
+
+    `include "bcd_utils.vh"
 
     localparam CLKS_PER_BIT = 10417;
     // UART
@@ -79,7 +79,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
                             8'hAA,                                      // Byte 0: Sync Header
                             {boot_state, calibration_done, 3'b000},     // Byte 1: Status Flags
                             RPeriod[15:0],                              // Bytes 2-3: Actual Ball Ticks
-                            SETPOINT_TICKS[15:0],                       // Bytes 4-5: Target Setpoint Ticks
+                            Modified_TICKS[15:0],                       // Bytes 4-5: Target Setpoint Ticks
                             pwm_scaled_16                               // Bytes 6-7: Servo PWM / 4
                         };
                         tx_state <= 4'd1;
@@ -163,42 +163,12 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
 
     reg signed [64:0] target_pwm;
     
-      initial begin
-        NextState <= 4'h0;
-        last_error <= 33'h0;
-        i_accumulator <= 40'h0;
-    end
-    
-    
     // Reset Button Setup(BTNC)
     reg button = 0;
     reg button_2 = 0;
     reg Clear = 0;
     reg Prev = 0;
     reg [19:0] debounce = 0;
-    
-   always @(posedge clk100) begin
-        button <= btnc;
-        button_2 <= button;
-        if (button_2 == Clear) debounce <= 0;
-        else begin
-            debounce <= debounce + 1;
-            if (debounce == 20'd1_000_000) begin   // ~10 ms 
-                Clear <= button_2;
-                debounce <= 0;
-            end
-        end
-        Prev <= Clear;
-    end
-    
-    wire reset_pulse = Clear & ~Prev;
-    
-    
-    ///---------Moving Ball Center
-    wire btnr_press;
-    wire btnl_press;
-    button_pulse BR (clk100, btnr, btnr_press);
-    button_pulse BL (clk100, btnl, btnl_press);
 
   // High and Low changing increments
      wire [31:0] Low = MIN_DIST_TICKS  + 32'd5800;
@@ -221,39 +191,21 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
                 Modified_TICKS <= Modified_TICKS - 32'd5800;
         end
     end
- 
-    
-    
-    
+
     always @(posedge clk100) begin
-        count <= count + 1;
-        
-        //Synchronizer for flip-Flop Echo, 2 will recieve old data with every new change from echo
-        Echo_2 <= Echo_1; 
-        Echo_1 <= Echo;
-        
-
-         case (State)
-        4'h0: begin                       // init trigger
-            RTrig <= 1'b0;
-            count <= 32'h0;
-            NextState <= 4'h1;
-        end
-
-        4'h1: begin                       // trigger + measure echo
-            if (count < 32'd1_000) begin
-                RTrig <= 1'b1;
-                RPeriod <= 32'h0;
+        button <= btnc;
+        button_2 <= button;
+        if (button_2 == Clear) debounce <= 0;
+        else begin
+            debounce <= debounce + 1;
+            if (debounce == 20'd1_000_000) begin   // ~10 ms 
+                Clear <= button_2;
+                debounce <= 0;
             end
-            else if (count < 32'd6_000_000) begin
-                RTrig <= 1'b0;
-                if (Echo_2 == 1) RPeriod <= RPeriod + 32'd1;
-            end
-            else NextState <= 4'h2;
         end
         Prev <= Clear;
     end
-    
+
     wire reset_pulse = Clear & ~Prev;
     
     
@@ -314,31 +266,6 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         .red(VGA_R), .green(VGA_G), .blue(VGA_B),
         .hsync(VGA_HS), .vsync(VGA_VS)
     );
-
-    // High and Low changing increments
-    wire [31:0] Low = MIN_DIST_TICKS  + 32'd5800;
-    wire [31:0] High = MAX_BOUND_TICKS - 32'd5800;
-     
-    //Have an error where ball was stuck when midpoint is changed, need to set recalibration
-     
-    always @(posedge clk100) begin
-    if (reset_pulse || !calibration_done) begin
-            // BTNC pressed or still calibrating: original center target
-            Modified_TICKS <= SETPOINT_TICKS;
-       
-        end // Changes midpoint location by 1cm
-        else if (btnr_press) begin
-            if (Modified_TICKS + 32'd5800 <= High)
-                    Modified_TICKS <= Modified_TICKS +32'd5800;
-                end
-        else if (btnl_press) begin
-            if (Modified_TICKS >= Low + 32'd5800)
-                Modified_TICKS <= Modified_TICKS - 32'd5800;
-        end
-    end
- 
-    
-    
     
     always @(posedge clk100) begin
         count <= count + 1;
@@ -572,44 +499,6 @@ module PWM_Gen(clk100, Input, PWM_Pulse);
         else PWM_Pulse = 0;
     end
 endmodule
-
-
-
-
-
-//Added Algorithm
-// Sequential binary-to-BCD, double dabble algorithm
-module bin2bcd_seq(clk, bin, bcd);
-    input clk;
-    input [13:0] bin;
-    output reg [15:0] bcd = 16'd0;
-
-    reg [4:0]  count = 0;
-    reg [13:0] shift = 0;
-    reg [15:0] acc = 0;
-
-    // add-3 >= 5
-    wire [15:0] adj = {
-        (acc[15:12] >= 5) ? acc[15:12] + 4'd3 : acc[15:12],
-        (acc[11:8]  >= 5) ? acc[11:8]  + 4'd3 : acc[11:8],
-        (acc[7:4]   >= 5) ? acc[7:4]   + 4'd3 : acc[7:4],
-        (acc[3:0]   >= 5) ? acc[3:0]   + 4'd3 : acc[3:0] };
-
-    always @(posedge clk) begin
-        if (count == 0) begin
-            shift <= bin; acc <= 16'd0; count <= 1;
-        end else if (count <= 14) begin
-            {acc, shift} <= {adj, shift} << 1;
-            count <= count + 1;
-        end else begin
-            bcd <= acc; count <= 0;
-        end
-    end
-endmodule
-
-
-
-
 
 module SSEG (seg,disp,clk100,BCD);
     input wire clk100;
