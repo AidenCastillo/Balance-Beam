@@ -7,6 +7,7 @@
 
 //////////////////////////////////////////////////////////////////////////////////
 
+`include "bcd_utils.vh"
 
 module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD_IN, LED, CPU_RESETN, VGA_R, VGA_G, VGA_B, VGA_HS, VGA_VS);
     input clk100;
@@ -229,7 +230,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     always @(posedge clk100) begin
         ack_sync <= {ack_sync[0], sample_ack};
         if (State == 4'h2 && ack_sync[1] == sample_request) begin
-            sample_data <= {RPeriod, SETPOINT_TICKS};
+            sample_data <= {RPeriod, Modified_TICKS};
             sample_request <= ~sample_request;
         end
     end
@@ -251,14 +252,14 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         .hsync(VGA_HS), .vsync(VGA_VS)
     );
 
-  // High and Low changing increments
-     wire [31:0] Low = MIN_DIST_TICKS  + 32'd5800;
-     wire [31:0] High = MAX_BOUND_TICKS - 32'd5800;
+    // High and Low changing increments
+    wire [31:0] Low = MIN_DIST_TICKS  + 32'd5800;
+    wire [31:0] High = MAX_BOUND_TICKS - 32'd5800;
      
-     //Have an error where ball was stuck when midpoint is changed, need to set recalibration
+    //Have an error where ball was stuck when midpoint is changed, need to set recalibration
      
-     always @(posedge clk100) begin
-     if (reset_pulse || !calibration_done) begin
+    always @(posedge clk100) begin
+    if (reset_pulse || !calibration_done) begin
             // BTNC pressed or still calibrating: original center target
             Modified_TICKS <= SETPOINT_TICKS;
        
@@ -448,10 +449,12 @@ wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_inte
         angle_magnitude <= angle[34] ? -angle[13:0] : angle[13:0];
     end
 
-    //    Binary to BCD
-    wire [15:0] pos_bcd, angle_bcd;
-    bin2bcd_seq B1 (clk100, dist_mm,  pos_bcd);
-    bin2bcd_seq B2 (clk100, angle_magnitude, angle_bcd);
+    reg [15:0] pos_bcd = 16'd0;
+    reg [15:0] angle_bcd = 16'd0;
+    always @(posedge clk100) begin
+        pos_bcd   <= bin2bcd14(dist_mm);
+        angle_bcd <= bin2bcd14(angle_magnitude);
+    end
 
     // Left 4 digits: sign, tens, ones, tenths -> -12.5
     // Right 4 digits: mm shown as cm with one decimal -> 29.5 cm
