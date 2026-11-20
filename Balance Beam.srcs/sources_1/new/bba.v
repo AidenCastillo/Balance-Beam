@@ -176,8 +176,12 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
      
      //Have an error where ball was stuck when midpoint is changed, need to set recalibration
      
+  //Switch 0 toggle
+     wire toggle = sw[0];
+
+
      always @(posedge clk100) begin
-     if (reset_pulse || !calibration_done) begin
+     if (reset_pulse || !calibration_done || !toggle) begin
             // BTNC pressed or still calibrating: original center target
             Modified_TICKS <= SETPOINT_TICKS;
        

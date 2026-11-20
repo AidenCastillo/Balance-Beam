@@ -1,0 +1,5 @@
+ PID values
+
+ wire [31:0] Kp_scaled = 32'd030; // Equivalent to Kp = 0.25 (scaled by 256)
+    wire [31:0] Ki_scaled = 32'd004;
+    wire [31:0] Kd_scaled = 32'd045; // incremented kd to not let ball overshoot (Still updating values, temporary fix)
