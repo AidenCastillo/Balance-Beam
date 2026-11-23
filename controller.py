@@ -4,7 +4,7 @@ import threading
 import time
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
-from matplotlib.widgets import Button
+from matplotlib.widgets import Button, TextBox
 
 UART_PORT = 'COM3'
 UART_BAUD = 9600
@@ -130,6 +130,28 @@ ax_clear = plt.axes([0.28, 0.06, 0.14, 0.045])
 btn_clear = Button(ax_clear, 'CLEAR GRAPH', color='#e67e22', hovercolor='#d35400')
 btn_clear.label.set_color('white')
 btn_clear.label.set_weight('bold')
+
+def send_target_cm(text):
+    if not (ser and ser.is_open):
+        print("Serial port not connected.")
+        return
+    try:
+        cm_val = float(text)
+        # Convert cm to scaled ticks (ticks / 8)
+        scaled_ticks = int(round((cm_val + SENSOR_OFFSET_CM) * TICKS_PER_CM))
+        scaled_ticks = max(0, min(65535, scaled_ticks))
+
+        # Pack Big-Endian: 0x55 Header + 16-bit unsigned integer
+        cmd_packet = struct.pack('>BH', 0x55, scaled_ticks)
+        ser.write(cmd_packet)
+        print(f"Sent new target: {cm_val:.1f} cm ({scaled_ticks} scaled ticks)")
+    except ValueError:
+        print(f"Invalid number entered: '{text}'")
+
+ax_textbox = plt.axes([0.55, 0.06, 0.12, 0.045])
+txt_target = TextBox(ax_textbox, 'Set Target (cm): ', initial='29.5')
+txt_target.on_submit(send_target_cm)
+
 
 def toggle_pause(event):
     global is_paused

@@ -33,6 +33,11 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     wire [7:0] w_rx_byte;
     wire       w_tx_active;
     wire       w_tx_done;
+    // Command Parser (3-Byte Frame: [0x55] [Target_High] [Target_Low])
+    reg [1:0]  rx_state        = 2'd0;
+    reg [15:0] rx_target_raw   = 16'd0;
+    reg        uart_set_target = 1'b0;
+
 
     uart_rx #(
         .CLKS_PER_BIT(CLKS_PER_BIT)
@@ -65,6 +70,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     // Scale 100k-200k PWM down by 4 (>> 2) so it fits in 16 bits (25,000 - 50,000)
     wire [15:0] pwm_scaled_16 = multiplexed_pwm_input[17:2];
 
+    // TX
     always @(posedge clk100 or negedge CPU_RESETN) begin
         if (!CPU_RESETN) begin
             tx_state <= 4'd0;
@@ -107,6 +113,36 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         end
     end
 
+    // RX
+    always @(posedge clk100 or negedge CPU_RESETN) begin
+        if (!CPU_RESETN) begin
+            rx_state        <= 2'd0;
+            uart_set_target <= 1'b0;
+        end else begin
+            uart_set_target <= 1'b0; // Single-cycle strobe
+
+            if (w_rx_dv) begin
+                case (rx_state)
+                    2'd0: begin
+                        if (w_rx_byte == 8'h55) // Command Sync
+                            rx_state <= 2'd1;
+                    end
+                    2'd1: begin
+                        rx_target_raw[15:8] <= w_rx_byte;
+                        rx_state <= 2'd2;
+                    end
+                    2'd2: begin
+                        rx_target_raw[7:0] <= w_rx_byte;
+                        uart_set_target    <= 1'b1;
+                        rx_state           <= 2'd0;
+                    end
+                    default: rx_state <= 2'd0;
+                endcase
+            end
+        end
+    end
+
+
     reg [31:0]count;
     reg [3:0] NextState;
     wire [3:0] State;
@@ -123,7 +159,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     reg [31:0] MAX_BOUND_TICKS = 32'd330600; // Fallback: ~57cm in clock cycles (57 * 5800)
     localparam [31:0] SETPOINT_TICKS  = 32'd171100; // Fallback: ~29.5cm center point (Needs to not change as it is the main center point value)
     
-     reg [31:0] Modified_TICKS = SETPOINT_TICKS;
+    reg [31:0] Modified_TICKS = SETPOINT_TICKS;
     
     
     //Echo sync
@@ -170,25 +206,37 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     reg Prev = 0;
     reg [19:0] debounce = 0;
 
-  // High and Low changing increments
-     wire [31:0] Low = MIN_DIST_TICKS  + 32'd5800;
-     wire [31:0] High = MAX_BOUND_TICKS - 32'd5800;
+    // High and Low changing increments
+    wire [31:0] Low = MIN_DIST_TICKS  + 32'd5800;
+    wire [31:0] High = MAX_BOUND_TICKS - 32'd5800;
+    localparam [31:0] SAFE_MIN_TICKS = 32'd11600;  // 2.0 cm (2 * 5800)
+    localparam [31:0] SAFE_MAX_TICKS = 32'd330600; // 57.0 cm (57 * 5800)
+
      
-     //Have an error where ball was stuck when midpoint is changed, need to set recalibration
-     
-     always @(posedge clk100) begin
-     if (reset_pulse || !calibration_done) begin
+    //Have an error where ball was stuck when midpoint is changed, need to set recalibration
+    
+    wire [31:0] uart_target_ticks = {13'd0, rx_target_raw, 3'b000};
+
+    always @(posedge clk100) begin
+        if (reset_pulse || !calibration_done) begin
             // BTNC pressed or still calibrating: original center target
             Modified_TICKS <= SETPOINT_TICKS;
-       
-        end // Changes midpoint location by 1cm
-        else if (btnr_press) begin
+        end
+        else if (uart_set_target) begin
+            if (uart_target_ticks < SAFE_MIN_TICKS)
+                Modified_TICKS <= SAFE_MIN_TICKS;
+            else if (uart_target_ticks > SAFE_MAX_TICKS)
+                Modified_TICKS <= SAFE_MAX_TICKS;
+            else
+                Modified_TICKS <= uart_target_ticks;
+        end
+        else if (btnr_press) begin // Changes midpoint location by 1cm
             if (Modified_TICKS + 32'd5800 <= High)
                     Modified_TICKS <= Modified_TICKS +32'd5800;
-                end
+        end
         else if (btnl_press) begin
             if (Modified_TICKS >= Low + 32'd5800)
-                Modified_TICKS <= Modified_TICKS - 32'd5800;
+               Modified_TICKS <= Modified_TICKS - 32'd5800;
         end
     end
 
