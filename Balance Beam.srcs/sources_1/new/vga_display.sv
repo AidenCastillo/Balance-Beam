@@ -157,7 +157,7 @@ module vga_wrapper(
 );
     wire pixel_clk, pixel_locked;
     clk_wiz_0 pixel_clock (
-        .clk_in1(clk100), .reset(~CPU_RESETN),
+        .clk_in1(clk100), .reset(~rst_n),
         .clk_out1(pixel_clk), .locked(pixel_locked)
     );
     (* ASYNC_REG = "TRUE" *) reg [1:0] video_reset = 2'b11;
@@ -178,7 +178,7 @@ module vga_wrapper(
 
     always @(posedge clk100) begin
         ack_sync <= {ack_sync[0], sample_ack};
-        if (sample_trigger == 4'h2 && ack_sync[1] == sample_request) begin
+        if (sample_trigger && ack_sync[1] == sample_request) begin
             sample_data <= {echo_ticks, target_ticks};
             sample_request <= ~sample_request;
         end
