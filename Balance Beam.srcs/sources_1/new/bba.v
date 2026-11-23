@@ -104,13 +104,6 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     
 
     reg signed [64:0] target_pwm;
-    
-    // Reset Button Setup(BTNC)
-    reg button = 0;
-    reg button_2 = 0;
-    reg Clear = 0;
-    reg Prev = 0;
-    reg [19:0] debounce = 0;
 
     // High and Low changing increments
     wire [31:0] Low = MIN_DIST_TICKS  + 32'd5800;
@@ -134,31 +127,17 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
             else
                 Modified_TICKS <= uart_target_ticks;
         end
-        else if (btnr_press) begin // Changes midpoint location by 1cm
-            if (Modified_TICKS + 32'd5800 <= High)
-                    Modified_TICKS <= Modified_TICKS +32'd5800;
+        else if (btnr_press) begin // Increases setpoint by 1 cm up to 57.0 cm
+            if (Modified_TICKS + 32'd5800 <= SAFE_MAX_TICKS)
+                Modified_TICKS <= Modified_TICKS + 32'd5800;
         end
-        else if (btnl_press) begin
-            if (Modified_TICKS >= Low + 32'd5800)
-               Modified_TICKS <= Modified_TICKS - 32'd5800;
+        else if (btnl_press) begin // Decreases setpoint by 1 cm down to 2.0 cm
+            if (Modified_TICKS >= SAFE_MIN_TICKS + 32'd5800)
+                Modified_TICKS <= Modified_TICKS - 32'd5800;
         end
     end
 
-    always @(posedge clk100) begin
-        button <= btnc;
-        button_2 <= button;
-        if (button_2 == Clear) debounce <= 0;
-        else begin
-            debounce <= debounce + 1;
-            if (debounce == 20'd1_000_000) begin   // ~10 ms 
-                Clear <= button_2;
-                debounce <= 0;
-            end
-        end
-        Prev <= Clear;
-    end
-
-    wire reset_pulse = Clear & ~Prev;
+    wire reset_pulse;
     
     
     ///---------Moving Ball Center
@@ -166,6 +145,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     wire btnl_press;
     button_pulse BR (clk100, btnr, btnr_press);
     button_pulse BL (clk100, btnl, btnl_press);
+    button_pulse BC (.clk100(clk100), .button(btnc), .pulse(reset_pulse));
 
     initial begin
         NextState <= 4'h0;
@@ -173,50 +153,17 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         i_accumulator <= 40'h0;
     end
 
-    wire pixel_clk, pixel_locked;
-    clk_wiz_0 pixel_clock (
-        .clk_in1(clk100), .reset(~CPU_RESETN),
-        .clk_out1(pixel_clk), .locked(pixel_locked)
-    );
-    (* ASYNC_REG = "TRUE" *) reg [1:0] video_reset = 2'b11;
-    always @(posedge pixel_clk or negedge pixel_locked) begin
-        if (!pixel_locked)
-            video_reset <= 2'b11;
-        else
-            video_reset <= {video_reset[0], 1'b0};
-    end
-
-    reg [63:0] sample_data = 0;
-    reg sample_request = 0;
-    reg sample_ack = 0;
-    (* ASYNC_REG = "TRUE" *) reg [1:0] ack_sync = 0;
-    (* ASYNC_REG = "TRUE" *) reg [1:0] request_sync = 0;
-    reg [63:0] pixel_sample = 0;
-    reg pixel_sample_valid = 0;
-
-    always @(posedge clk100) begin
-        ack_sync <= {ack_sync[0], sample_ack};
-        if (State == 4'h2 && ack_sync[1] == sample_request) begin
-            sample_data <= {RPeriod, Modified_TICKS};
-            sample_request <= ~sample_request;
-        end
-    end
-
-    always @(posedge pixel_clk) begin
-        request_sync <= {request_sync[0], sample_request};
-        if (request_sync[1] != sample_ack) begin
-            pixel_sample <= sample_data;
-            pixel_sample_valid <= 1'b1;
-            sample_ack <= request_sync[1];
-        end
-    end
-
-    vga_display video (
-        .pixel_clk(pixel_clk), .reset(video_reset[1]),
-        .sample_valid(pixel_sample_valid),
-        .echo_ticks(pixel_sample[63:32]), .target_ticks(pixel_sample[31:0]),
-        .red(VGA_R), .green(VGA_G), .blue(VGA_B),
-        .hsync(VGA_HS), .vsync(VGA_VS)
+    vga_wrapper u_vga (
+        .clk100         (clk100),
+        .rst_n          (CPU_RESETN),
+        .sample_trigger (State == 4'h2),
+        .echo_ticks     (RPeriod),
+        .target_ticks   (Modified_TICKS),
+        .VGA_R          (VGA_R),
+        .VGA_G          (VGA_G),
+        .VGA_B          (VGA_B),
+        .VGA_HS         (VGA_HS),
+        .VGA_VS         (VGA_VS)
     );
     
     always @(posedge clk100) begin
