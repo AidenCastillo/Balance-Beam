@@ -39,7 +39,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         .rst_n            (CPU_RESETN),
         .rx_serial        (UART_TXD_IN),
         .tx_serial        (UART_TXD),
-        .send_telemetry   (State == 4'h2),
+        .send_telemetry   (sensor_valid),
         .boot_state       (boot_state),
         .calibration_done (calibration_done),
         .echo_ticks       (RPeriod),
@@ -49,16 +49,29 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         .target_ticks_out (uart_target_ticks)
     );
 
-    reg [31:0]count;
-    reg [3:0] NextState;
-    wire [3:0] State;
+    
+    localparam [3:0] S_WAIT_SAMPLE = 4'h0,
+                     S_CALIB_OR_GO = 4'h1,
+                     S_CALC_ERROR  = 4'h2,
+                     S_CALC_P      = 4'h3,
+                     S_CALC_D      = 4'h4,
+                     S_SUM_PWM     = 4'h5,
+                     S_CLAMP_OUT   = 4'h6;
+
+
+    reg [3:0] state = S_WAIT_SAMPLE;
     reg RTrig;
-    reg [31:0] RPeriod;
-    wire [31:0] Period;
+    wire [31:0] RPeriod;
+    wire        sensor_valid;
 
-    assign State = NextState;
-    assign Trig = RTrig;
-
+    ping_sensor u_sensor (
+        .clk          (clk100),
+        .rst          (reset_pulse),
+        .echo         (Echo),
+        .trig         (Trig),
+        .echo_ticks   (RPeriod),
+        .sample_valid (sensor_valid)
+    );
    
 // Echo timing is 58us / 10ns = 5800 Ticks = 1cm
     reg [31:0] MIN_DIST_TICKS = 32'd11600;   // Fallback: ~2cm in clock cycles (2 * 5800) (TICKS were measured  by another an extra 10)
@@ -67,9 +80,6 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     
     reg [31:0] Modified_TICKS = SETPOINT_TICKS;
     
-    
-    //Echo sync
-    reg Echo_1, Echo_2;
     //Reading Checker: Max and MIN distance to be measure at 
     parameter [31:0] MIN =  32'd5800; //~0cm minimum range
     parameter [31:0] MAX = 32'd350000;// 60cm MAX range
@@ -148,7 +158,6 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     button_pulse BC (.clk100(clk100), .button(btnc), .pulse(reset_pulse));
 
     initial begin
-        NextState <= 4'h0;
         last_error <= 33'h0;
         i_accumulator <= 40'h0;
     end
@@ -156,7 +165,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     vga_wrapper u_vga (
         .clk100         (clk100),
         .rst_n          (CPU_RESETN),
-        .sample_trigger (State == 4'h2),
+        .sample_trigger (sensor_valid),
         .echo_ticks     (RPeriod),
         .target_ticks   (Modified_TICKS),
         .VGA_R          (VGA_R),
@@ -167,119 +176,9 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     );
     
     always @(posedge clk100) begin
-        count <= count + 1;
-        
-        //Synchronizer for flip-Flop Echo, 2 will recieve old data with every new change from echo
-        Echo_2 <= Echo_1; 
-        Echo_1 <= Echo;
-        
-
-         case (State)
-        4'h0: begin                       // init trigger
-            RTrig <= 1'b0;
-            count <= 32'h0;
-            NextState <= 4'h1;
-        end
-
-        4'h1: begin                       // trigger + measure echo
-            if (count < 32'd1_000) begin
-                RTrig <= 1'b1;
-                RPeriod <= 32'h0;
-            end
-            else if (count < 32'd6_000_000) begin
-                RTrig <= 1'b0;
-                if (Echo_2 == 1) RPeriod <= RPeriod + 32'd1;
-            end
-            else NextState <= 4'h2;
-        end
-
-        4'h2:                       // calibration, then hand off to control
-            if (!calibration_done) begin
-                calib_timer <= calib_timer + 32'd6_000_000;
-                case (boot_state)
-                    4'd0: begin
-                        calib_pwm_output <= 64'd120_000;           // tilt toward sensor
-                        if (calib_timer >= 32'd400_000_000) begin
-                            calib_timer <= 0; boot_state <= 4'd1;
-                        end
-                    end
-                    4'd1: begin
-                        if (RPeriod > MIN) MIN_DIST_TICKS <= RPeriod + 32'd5800;
-                        calib_timer <= 0; boot_state <= 4'd2;
-                    end
-                    4'd2: begin
-                        calib_pwm_output <= 64'd180_000;           // tilt away from sensor
-                        if (calib_timer >= 32'd400_000_000) begin
-                            calib_timer <= 0; boot_state <= 4'd3;
-                        end
-                    end
-                    4'd3: begin
-                        if (RPeriod > MIN) MAX_BOUND_TICKS <= RPeriod - 32'd5800;
-                        calib_timer <= 0; boot_state <= 4'd4;
-                    end
-                    4'd4: begin
-                        calib_pwm_output <= 64'd150_000;           // level
-                        calib_timer <= 0; boot_state <= 4'd5;
-                    end
-                    4'd5: begin
-                        if (calib_timer >= 32'd100_000_000) calibration_done <= 1'b1;
-                    end
-                endcase
-                NextState <= 4'h0;
-            end
-            else NextState <= 4'h3;
-      
-        // ---- Extra cases to keep the ball to be measuring----
-        4'h3: begin                       // error = setpoint - position
-            if (RPeriod > MIN && RPeriod < MAX) begin
-                error <= $signed({1'b0, Modified_TICKS}) - $signed({1'b0, RPeriod});
-                NextState <= 4'h4;
-            end
-            else NextState <= 4'h0;       // Error:re-measure entirely
-        end
-
-        4'h4: begin
-            p_term     <= (error * $signed({1'b0, Kp_scaled})) >>> 8;
-            error_diff <= error - last_error;
-            total_err    <= error[32] ? -error : error;  //Will store the value if the 32bit is 1 or 0
-            NextState  <= 4'h5;
-        end
-
-        4'h5: begin
-            d_term    <= (error_diff * $signed({1'b0, Kd_scaled})) >>> 8;
-            NextState <= 4'h6;
-        end
-
-        4'h6: begin
-            target_pwm <= $signed(65'd150_000) + p_term + d_term;
-            NextState  <= 4'h7;
-        end
-
-        4'h7: begin                       // clamp, remember error, check center(updated clamp)
-            if (target_pwm > $signed(65'd160_000))      pid_pwm_input <= 64'd160_000;
-            else if (target_pwm < $signed(65'd140_000)) pid_pwm_input <= 64'd140_000;
-            else                                        pid_pwm_input <= target_pwm[63:0];
-
-            last_error <= error;
-
-            if (total_err < $signed({1'b0, 32'd5800})) begin
-                if (Row < Row_counter) Row <= Row + 1;
-            end
-            else Row <= 0;
-            center <= (Row >= Row_counter);
-
-            NextState <= 4'h0;            // measure again
-        end
-
-        default: NextState <= 4'h0;
-        endcase
-        //Resets entire ball location along with the changed values
+                //Resets entire ball location along with the changed values
         if (reset_pulse) begin
-            NextState        <= 4'h0;
-            count            <= 32'h0;
-            RTrig            <= 1'b0;
-            RPeriod          <= 32'h0;
-
+            state            <= S_WAIT_SAMPLE;
             calibration_done <= 1'b0;
             boot_state       <= 4'd0;
             calib_timer      <= 32'd0;
@@ -293,9 +192,94 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
             error            <= 33'sd0;
             Row              <= 8'd0;
             center           <= 1'b0;
+        end else begin
+            case (state)
+                S_WAIT_SAMPLE: begin                       // init trigger
+                    if (sensor_valid)
+                        state <= S_CALIB_OR_GO;
+                end
+
+                S_CALIB_OR_GO:                       // calibration, then hand off to control
+                    if (!calibration_done) begin
+                        calib_timer <= calib_timer + 32'd6_000_000;
+                        case (boot_state)
+                            4'd0: begin
+                                calib_pwm_output <= 64'd120_000;           // tilt toward sensor
+                                if (calib_timer >= 32'd400_000_000) begin
+                                    calib_timer <= 0; boot_state <= 4'd1;
+                                end
+                            end
+                            4'd1: begin
+                                if (RPeriod > MIN) MIN_DIST_TICKS <= RPeriod + 32'd5800;
+                                calib_timer <= 0; boot_state <= 4'd2;
+                            end
+                            4'd2: begin
+                                calib_pwm_output <= 64'd180_000;           // tilt away from sensor
+                                if (calib_timer >= 32'd400_000_000) begin
+                                    calib_timer <= 0; boot_state <= 4'd3;
+                                end
+                            end
+                            4'd3: begin
+                                if (RPeriod > MIN) MAX_BOUND_TICKS <= RPeriod - 32'd5800;
+                                calib_timer <= 0; boot_state <= 4'd4;
+                            end
+                            4'd4: begin
+                                calib_pwm_output <= 64'd150_000;           // level
+                                calib_timer <= 0; boot_state <= 4'd5;
+                            end
+                            4'd5: begin
+                                if (calib_timer >= 32'd100_000_000) calibration_done <= 1'b1;
+                            end
+                        endcase
+                        state <= S_WAIT_SAMPLE;
+                    end
+                    else state <= S_CALC_ERROR;
+            
+                // ---- Extra cases to keep the ball to be measuring----
+                S_CALC_ERROR: begin                       // error = setpoint - position
+                    if (RPeriod > MIN && RPeriod < MAX) begin
+                        error <= $signed({1'b0, Modified_TICKS}) - $signed({1'b0, RPeriod});
+                        state <= S_CALC_P;
+                    end
+                    else state = S_WAIT_SAMPLE;       // Error:re-measure entirely
+                end
+
+                S_CALC_P: begin
+                    p_term     <= (error * $signed({1'b0, Kp_scaled})) >>> 8;
+                    error_diff <= error - last_error;
+                    total_err    <= error[32] ? -error : error;  //Will store the value if the 32bit is 1 or 0
+                    state  <= S_CALC_D;
+                end
+
+                S_CALC_D: begin
+                    d_term    <= (error_diff * $signed({1'b0, Kd_scaled})) >>> 8;
+                    state <= S_SUM_PWM;
+                end
+
+                S_SUM_PWM: begin
+                    target_pwm <= $signed(65'd150_000) + p_term + d_term;
+                    state  <= S_CLAMP_OUT;
+                end
+
+                S_CLAMP_OUT: begin                       // clamp, remember error, check center(updated clamp)
+                    if (target_pwm > $signed(65'd160_000))      pid_pwm_input <= 64'd160_000;
+                    else if (target_pwm < $signed(65'd140_000)) pid_pwm_input <= 64'd140_000;
+                    else                                        pid_pwm_input <= target_pwm[63:0];
+
+                    last_error <= error;
+
+                    if (total_err < $signed({1'b0, 32'd5800})) begin
+                        if (Row < Row_counter) Row <= Row + 1;
+                    end
+                    else Row <= 0;
+                    center <= (Row >= Row_counter);
+
+                    state <= 4'h0;            // measure again
+                end
+
+                default: state <= 4'h0;
+            endcase
         end
-         
-        
     end
 
     wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid_pwm_input;
@@ -309,7 +293,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         .ANGLE_CALIB_Q16 (16'sd982)
     ) u_display (
         .clk100       (clk100),
-        .sample_valid (State == 4'h2),
+        .sample_valid (sensor_valid),
         .echo_ticks   (RPeriod),
         .active_pwm   (multiplexed_pwm_input[31:0]),
         .seg          (seg),
