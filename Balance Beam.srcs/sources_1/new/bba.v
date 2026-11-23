@@ -351,72 +351,24 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         
     end
 
-wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid_pwm_input;
-wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_internal_drive;
-
-
-
-
-
-
-//              Angle-Degree Converter
-// Real value = 1180 * (beam degrees / servo degrees). Display show 54.1 at beginning, so calculated the differece between the values, may be incorrect or need to fix.
-    localparam signed [15:0] Angle_Calibration = 16'sd982;
-
-    //Position: latch only complete, valid echo reading
-    reg [31:0] distance_ticks = 32'd0;
-    always @(posedge clk100)
-        if (State == 4'h2 && RPeriod > MIN && RPeriod < MAX)
-            distance_ticks <= RPeriod;
-
-    //  mm = ticks/580 ~ (ticks*7232) Shifts >>22
-    wire [31:0] tick_mm = distance_ticks[18:0] * 13'd7232;
-    reg  [13:0] dist_mm = 14'd0; //ball distance in milimeters
-    always @(posedge clk100)
-        dist_mm <= tick_mm >> 22;
-
-    // Angle: derived from the PWM (after PWM clamp)
-    wire [31:0] drive   = multiplexed_pwm_input[31:0];
-    wire [31:0] drive_c = (drive < 32'd100_000) ? 32'd100_000 :
-                          (drive > 32'd200_000) ? 32'd200_000 : drive;
-
-    wire signed [18:0] angle_diff = $signed({1'b0, drive_c[17:0]}) - 19'sd150_000;
-
-    reg signed [34:0] angle = 35'sd0;      // signed degit to tenths of the degree
-    reg        [13:0] angle_magnitude = 14'd0;
-    reg               angle_signed = 1'b0;
-    always @(posedge clk100) begin
-        angle   <= (angle_diff * Angle_Calibration) >>> 16;
-        angle_signed <= angle[34];
-        angle_magnitude <= angle[34] ? -angle[13:0] : angle[13:0];
-    end
-
-    reg [15:0] pos_bcd = 16'd0;
-    reg [15:0] angle_bcd = 16'd0;
-    always @(posedge clk100) begin
-        pos_bcd   <= bin2bcd14(dist_mm);
-        angle_bcd <= bin2bcd14(angle_magnitude);
-    end
-
-    // Left 4 digits: sign, tens, ones, tenths -> -12.5
-    // Right 4 digits: mm shown as cm with one decimal -> 29.5 cm
-    // sign nib: E = '-', F = blank
-    wire [3:0]  signed_digit = angle_signed ? 4'hE : 4'hF;
-    wire [31:0] display_num = {signed_digit, angle_bcd[11:0], pos_bcd};
-
-
-
-
-
-
-
-
+    wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid_pwm_input;
+    wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_internal_drive;
 
     PWM_Gen IN105 (clk100, multiplexed_pwm_input, PWM);
 
-//DP_MASK adds the decimal point for degrees
-    // Left 4 digits show angle, Right 4 shows position 
-    SSEG #(.DP_MASK(8'b0010_0010)) IN106 (seg,disp,clk100,display_num);
+    telemetry_display #(
+        .ECHO_MIN_VALID  (MIN),
+        .ECHO_MAX_VALID  (MAX),
+        .ANGLE_CALIB_Q16 (16'sd982)
+    ) u_display (
+        .clk100       (clk100),
+        .sample_valid (State == 4'h2),
+        .echo_ticks   (RPeriod),
+        .active_pwm   (multiplexed_pwm_input[31:0]),
+        .seg          (seg),
+        .disp         (disp)
+    );
+
         
 
 endmodule
@@ -451,76 +403,6 @@ module PWM_Gen(clk100, Input, PWM_Pulse);
         else PWM_Pulse = 0;
     end
 endmodule
-
-module SSEG (seg,disp,clk100,BCD);
-    input wire clk100;
-    input wire [31:0] BCD;
-    output reg [7:0]seg;
-    output reg [7:0] disp;
-    parameter DP_MASK = 8'h00;
-
-    reg [3:0] Location = 0;
-    reg [3:0] Digit =0; // saves the BCD
-
-    initial begin
-        seg = 8'b11111111;
-        disp = 8'b11111111;
-       
-    end
-
-    wire Clk_Multi; //clock
-    CLK100MHZ_divider IN104(clk100, Clk_Multi);
-//changed to case statement
-    always@(*) begin
-        case (Digit)
-            4'h0: seg[6:0] = 7'b1000000;
-            4'h1: seg[6:0] = 7'b1111001;
-            4'h2: seg[6:0] = 7'b0100100;
-            4'h3: seg[6:0] = 7'b0110000;
-            4'h4: seg[6:0] = 7'b0011001;
-            4'h5: seg[6:0] = 7'b0010010;
-            4'h6: seg[6:0] = 7'b0000010;
-            4'h7: seg[6:0] = 7'b1111000;
-            4'h8: seg[6:0] = 7'b0000000;
-            4'h9: seg[6:0] = 7'b0010000;
-            4'hE: seg[6:0] = 7'b0111111;    // '-'
-            default: seg[6:0] = 7'b1111111; // blank
-        endcase
-        end
-
-always @(posedge Clk_Multi) begin
-        Location <= Location + 1;
-        disp   <= ~(8'b1 << Location[2:0]);
-        Digit  <= BCD[{Location[2:0],2'b00} +: 4];
-        seg[7] <= ~DP_MASK[Location[2:0]];   // active-low DP
-    end
-endmodule
-
-
-// Clock Divider
-module CLK100MHZ_divider(clk100, New_Clock);
-    input wire clk100;      
-    output reg New_Clock;     
-    
-    reg [31:0] count = 32'b00000000; 
-
-    initial begin
-        New_Clock = 0;
-        count = 0;
-    end
-
-    always @(posedge clk100) begin
-        count <= count + 1;   // Increment count
-        if (count == 31'd10000) begin
-            New_Clock <= ~New_Clock; // Toggle New Clock
-            count <= 31'b0;       // Reset count
-        end 
-    end
-endmodule
-
-
-
-
 
 // Button Press: Sends signal to clk when its pressed
 module button_pulse(clk100, button, pulse);
