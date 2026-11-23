@@ -29,119 +29,25 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
 
     localparam CLKS_PER_BIT = 10417;
     // UART
-    wire       w_rx_dv;
-    wire [7:0] w_rx_byte;
-    wire       w_tx_active;
-    wire       w_tx_done;
-    // Command Parser (3-Byte Frame: [0x55] [Target_High] [Target_Low])
-    reg [1:0]  rx_state        = 2'd0;
-    reg [15:0] rx_target_raw   = 16'd0;
-    reg        uart_set_target = 1'b0;
+    wire        uart_set_target;
+    wire [31:0] uart_target_ticks;
 
-
-    uart_rx #(
-        .CLKS_PER_BIT(CLKS_PER_BIT)
-    ) u_rx (
-        .i_clk       (clk100),
-        .i_rst_n     (CPU_RESETN),
-        .i_rx_serial (UART_TXD_IN),
-        .o_rx_dv     (w_rx_dv),
-        .o_rx_byte   (w_rx_byte)
+    uart_telemetry_link #(
+        .CLKS_PER_BIT(10417)
+    ) u_uart_link (
+        .clk              (clk100),
+        .rst_n            (CPU_RESETN),
+        .rx_serial        (UART_TXD_IN),
+        .tx_serial        (UART_TXD),
+        .send_telemetry   (State == 4'h2),
+        .boot_state       (boot_state),
+        .calibration_done (calibration_done),
+        .echo_ticks       (RPeriod),
+        .target_ticks     (Modified_TICKS),
+        .active_pwm       (multiplexed_pwm_input[31:0]),
+        .target_valid     (uart_set_target),
+        .target_ticks_out (uart_target_ticks)
     );
-
-    // (Streams 8-Byte Frame every 60ms / 16.6 Hz
-    reg        r_tx_dv   = 1'b0;
-    reg [7:0]  r_tx_byte = 8'h00;
-    reg [3:0]  tx_state  = 4'd0;
-    reg [63:0] tx_packet = 64'd0;
-
-    uart_tx #(
-        .CLKS_PER_BIT(CLKS_PER_BIT)
-    ) u_tx (
-        .i_clk       (clk100),
-        .i_rst_n     (CPU_RESETN),
-        .i_tx_dv     (r_tx_dv),
-        .i_tx_byte   (r_tx_byte),
-        .o_tx_active (w_tx_active),
-        .o_tx_serial (UART_TXD),
-        .o_tx_done   (w_tx_done)
-    );
-
-    // Scale 100k-200k PWM down by 4 (>> 2) so it fits in 16 bits (25,000 - 50,000)
-    wire [15:0] pwm_scaled_16 = multiplexed_pwm_input[17:2];
-
-    // TX
-    always @(posedge clk100 or negedge CPU_RESETN) begin
-        if (!CPU_RESETN) begin
-            tx_state <= 4'd0;
-            r_tx_dv  <= 1'b0;
-        end else begin
-            r_tx_dv <= 1'b0; // Default pulse low
-
-            case (tx_state)
-                4'd0: begin
-                    if (State == 4'h2 && !w_tx_active) begin
-                        tx_packet <= {
-                            8'hAA,                                      // Byte 0: Sync Header
-                            {boot_state, calibration_done, 3'b000},     // Byte 1: Status Flags
-                            RPeriod[18:3],                              // Bytes 2-3: Actual Ball Ticks / 8
-                            Modified_TICKS[18:3],                       // Bytes 4-5: Target Setpoint Ticks / 8
-                            pwm_scaled_16                               // Bytes 6-7: Servo PWM / 4
-                        };
-                        tx_state <= 4'd1;
-                    end
-                end
-
-                4'd1, 4'd2, 4'd3, 4'd4, 4'd5, 4'd6, 4'd7, 4'd8: begin
-                    if (!w_tx_active && !r_tx_dv) begin
-                        r_tx_byte <= tx_packet[63:56];
-                        r_tx_dv   <= 1'b1;
-                        tx_packet <= {tx_packet[55:0], 8'h00};
-                        tx_state  <= tx_state + 4'd1;
-                    end
-                end
-
-                4'd9: begin
-                    // Wait for final byte to finish before returning to idle
-                    if (w_tx_done) begin
-                        tx_state <= 4'd0;
-                    end
-                end
-
-                default: tx_state <= 4'd0;
-            endcase
-        end
-    end
-
-    // RX
-    always @(posedge clk100 or negedge CPU_RESETN) begin
-        if (!CPU_RESETN) begin
-            rx_state        <= 2'd0;
-            uart_set_target <= 1'b0;
-        end else begin
-            uart_set_target <= 1'b0; // Single-cycle strobe
-
-            if (w_rx_dv) begin
-                case (rx_state)
-                    2'd0: begin
-                        if (w_rx_byte == 8'h55) // Command Sync
-                            rx_state <= 2'd1;
-                    end
-                    2'd1: begin
-                        rx_target_raw[15:8] <= w_rx_byte;
-                        rx_state <= 2'd2;
-                    end
-                    2'd2: begin
-                        rx_target_raw[7:0] <= w_rx_byte;
-                        uart_set_target    <= 1'b1;
-                        rx_state           <= 2'd0;
-                    end
-                    default: rx_state <= 2'd0;
-                endcase
-            end
-        end
-    end
-
 
     reg [31:0]count;
     reg [3:0] NextState;
@@ -214,8 +120,6 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
 
      
     //Have an error where ball was stuck when midpoint is changed, need to set recalibration
-    
-    wire [31:0] uart_target_ticks = {13'd0, rx_target_raw, 3'b000};
 
     always @(posedge clk100) begin
         if (reset_pulse || !calibration_done) begin
