@@ -4,11 +4,11 @@
 // Reads one joystick axis through the XADC (VAUX2, via xadc_wiz_0), tracks the
 // rest position, and converts the deflection into a servo PWM width in clk ticks.
 //
-// Hardware: stick VRX -> 3 x 2.2k in series -> junction -> JXADC pin 3 (VRx),
-//           junction -> 2.2k -> GND (+100 nF), JXADC pin 9 (VRx_n) -> GND,
+// Hardware: stick VRX -> 3 x 2.2k in series -> seperate wire -> JXADC pin 3 (VRx),
+//            -> 2.2k -> wire that goes to  GND (+100 nF), JXADC pin 9 (VRx_n) -> GND,
 //           stick +5V pin -> board 3.3V, stick GND -> board GND.
 //
-// hold_center: 0 = rest position is re-captured every clock (leave stick untouched)
+// Center: 0 = rest position is re-captured every clock (leave stick untouched)
 //              1 = rest position is frozen (stick is live)
 //////////////////////////////////////////////////////////////////////////////////
 module analog_stick #(
@@ -58,13 +58,13 @@ module analog_stick #(
     always @(posedge clk100)
         if (xadc_ready) x_axis <= xadc_output[15:4];   // top 12 bits are the sample
 
-    // ---------------- Rest position ----------------
+    //Rest position 
     // Stick is set back at the center when PWM is set
     reg [11:0] stick_center = Center;
     always @(posedge clk100)
         if (AUTO_CENTER && !hold_center) stick_center <= x_axis;
 
-    // ---------------- Scaling ----------------
+    // Scaling
     wire signed [13:0] stick_delta = $signed({2'b00, x_axis}) - $signed({2'b00, stick_center});
     wire        [13:0] stick_total = stick_delta[13] ? -stick_delta : stick_delta;
 
