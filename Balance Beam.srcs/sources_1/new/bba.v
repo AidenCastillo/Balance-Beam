@@ -90,9 +90,14 @@ module BBa(
 
     reg [63:0] pid_pwm_input = 64'd150_000;
 
-    wire [31:0] Kp_scaled = 32'd030; // Equivalent to Kp = 0.25 (scaled by 256)
-    wire [31:0] Ki_scaled = 32'd004;
-    wire [31:0] Kd_scaled = 32'd090; // incremented kd to not let ball overshoot (Still updating values, temporary fix) 
+    reg [31:0] Kp_scaled = 32'd030; // Equivalent to Kp = 0.25 (scaled by 256)
+    reg [31:0] Ki_scaled = 32'd004;
+    reg [31:0] Kd_scaled = 32'd090; // incremented kd to not let ball overshoot (Still updating values, temporary fix) 
+
+    wire uart_set_kp;
+    wire uart_set_ki;
+    wire uart_set_kd;
+    wire [31:0] uart_gain_val;
     
     reg signed [32:0] error;
     reg signed [64:0] p_term;
@@ -111,9 +116,7 @@ module BBa(
     wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid_pwm_input;
     wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? PWM_TILT_NEAR : active_internal_drive;
     
-    uart_telemetry_link #(
-        .CLKS_PER_BIT(10417)
-    ) u_uart_link (
+    uart_telemetry_link u_uart_link (
         .clk              (clk100),
         .rst_n            (CPU_RESETN),
         .rx_serial        (UART_TXD_IN),
@@ -125,7 +128,11 @@ module BBa(
         .target_ticks     (Modified_TICKS),
         .active_pwm       (multiplexed_pwm_input[31:0]),
         .target_valid     (uart_set_target),
-        .target_ticks_out (uart_target_ticks)
+        .target_ticks_out (uart_target_ticks),
+        .kp_valid         (uart_set_kp),
+        .ki_valid         (uart_set_ki),
+        .kd_valid         (uart_set_kd),
+        .gain_out         (uart_gain_val)
     );
 
     ping_sensor u_sensor (
@@ -178,23 +185,37 @@ module BBa(
             Modified_TICKS <= SETPOINT_TICKS;
         end
         else if (uart_set_target) begin
-            if (uart_target_ticks < SAFE_MIN_TICKS)
-                Modified_TICKS <= SAFE_MIN_TICKS;
-            else if (uart_target_ticks > SAFE_MAX_TICKS)
-                Modified_TICKS <= SAFE_MAX_TICKS;
+            if (uart_target_ticks < MIN_DIST_TICKS)
+                Modified_TICKS <= MIN_DIST_TICKS;
+            else if (uart_target_ticks > MAX_BOUND_TICKS)
+                Modified_TICKS <= MAX_BOUND_TICKS;
             else
                 Modified_TICKS <= uart_target_ticks;
         end
         else if (btnr_press) begin // Increases setpoint by 1 cm up to 57.0 cm
-            if (Modified_TICKS + TICKS_PER_CM <= SAFE_MAX_TICKS)
+            if (Modified_TICKS + TICKS_PER_CM <= MAX_BOUND_TICKS)
                 Modified_TICKS <= Modified_TICKS + TICKS_PER_CM;
         end
         else if (btnl_press) begin // Decreases setpoint by 1 cm down to 2.0 cm
-            if (Modified_TICKS >= SAFE_MIN_TICKS + TICKS_PER_CM)
+            if (Modified_TICKS >= MIN_DIST_TICKS + TICKS_PER_CM)
                 Modified_TICKS <= Modified_TICKS - TICKS_PER_CM;
         end
     end
+
     
+    always @(posedge clk100) begin
+        if (reset_pulse) begin
+            Kp_scaled <= 32'd30;
+            Ki_scaled <= 32'd4;
+            Kd_scaled <= 32'd90;
+        end else begin
+            if (uart_set_kp) Kp_scaled <= uart_gain_val;
+            if (uart_set_ki) Ki_scaled <= uart_gain_val;
+            if (uart_set_kd) Kd_scaled <= uart_gain_val;
+        end
+    end
+
+
     // Main state machine
     always @(posedge clk100) begin
         sensor_valid_d <= sensor_valid;
@@ -223,35 +244,60 @@ module BBa(
 
                 S_CALIB_OR_GO: // calibration, then hand off to control
                     if (!calibration_done) begin
-                        calib_timer <= calib_timer + 32'd6_000_000;
                         case (boot_state)
                             4'd0: begin
-                                calib_pwm_output <= PWM_TILT_NEAR;           // tilt toward sensor
+                                calib_pwm_output <= PWM_TILT_NEAR; // Tilt toward sensor
                                 if (calib_timer >= 32'd400_000_000) begin
-                                    calib_timer <= 0; boot_state <= 4'd1;
+                                    calib_timer <= 32'd0;
+                                    boot_state  <= 4'd1;
+                                end else begin
+                                    calib_timer <= calib_timer + 32'd6_000_000;
                                 end
                             end
                             4'd1: begin
-                                if (RPeriod > MIN_VALID_TICKS) MIN_DIST_TICKS <= RPeriod + TICKS_PER_CM;
-                                calib_timer <= 0; boot_state <= 4'd2;
+                                if (RPeriod > MIN_VALID_TICKS && RPeriod < MAX_VALID_TICKS)
+                                    MIN_DIST_TICKS <= RPeriod + TICKS_PER_CM;
+                                else
+                                    MIN_DIST_TICKS <= SAFE_MIN_TICKS;
+                                calib_timer <= 32'd0;
+                                boot_state  <= 4'd2;
                             end
                             4'd2: begin
-                                calib_pwm_output <= PWM_TILT_FAR;           // tilt away from sensor
+                                calib_pwm_output <= PWM_TILT_FAR; // Tilt away from sensor
                                 if (calib_timer >= 32'd400_000_000) begin
-                                    calib_timer <= 0; boot_state <= 4'd3;
+                                    calib_timer <= 32'd0;
+                                    boot_state  <= 4'd3;
+                                end else begin
+                                    calib_timer <= calib_timer + 32'd6_000_000;
                                 end
                             end
                             4'd3: begin
-                                if (RPeriod > MIN_VALID_TICKS) MAX_BOUND_TICKS <= RPeriod - TICKS_PER_CM;
-                                calib_timer <= 0; boot_state <= 4'd4;
+                                if (RPeriod > MIN_VALID_TICKS && RPeriod < MAX_VALID_TICKS)
+                                    MAX_BOUND_TICKS <= RPeriod - TICKS_PER_CM;
+                                else
+                                    MAX_BOUND_TICKS <= SAFE_MAX_TICKS;
+                                calib_timer <= 32'd0;
+                                boot_state  <= 4'd4;
                             end
                             4'd4: begin
-                                calib_pwm_output <= 64'd150_000;           // level
-                                calib_timer <= 0; boot_state <= 4'd5;
+                                calib_pwm_output <= PWM_CENTER; // Level beam
+                                // Fallback to safe bounds if calibration readings were invalid/inverted
+                                if (MIN_DIST_TICKS >= MAX_BOUND_TICKS) begin
+                                    MIN_DIST_TICKS  <= SAFE_MIN_TICKS;
+                                    MAX_BOUND_TICKS <= SAFE_MAX_TICKS;
+                                end
+                                calib_timer <= 32'd0;
+                                boot_state  <= 4'd5;
                             end
                             4'd5: begin
-                                if (calib_timer >= 32'd100_000_000) calibration_done <= 1'b1;
+                                if (calib_timer >= 32'd100_000_000) begin
+                                    calibration_done <= 1'b1;
+                                    calib_timer      <= 32'd0;
+                                end else begin
+                                    calib_timer <= calib_timer + 32'd6_000_000;
+                                end
                             end
+                            default: boot_state <= 4'd0;
                         endcase
                         state <= S_WAIT_SAMPLE;
                     end
@@ -263,7 +309,7 @@ module BBa(
                         error <= $signed({1'b0, Modified_TICKS}) - $signed({1'b0, RPeriod});
                         state <= S_CALC_P;
                     end
-                    else state = S_WAIT_SAMPLE;       // Error:re-measure entirely
+                    else state <= S_WAIT_SAMPLE;       // Error:re-measure entirely
                 end
 
                 S_CALC_P: begin

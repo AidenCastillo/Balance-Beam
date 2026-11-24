@@ -281,7 +281,7 @@ module uart_telemetry_link #(
             if (rx_dv) begin
                 case (rx_state)
                     RX_WAIT_SYNC: begin
-                        if (rx_byte == 8'h55 || rx_byte == 8'h56 || rx_byte == 8'h57) begin
+                        if (rx_byte == 8'h55 || rx_byte == 8'h56 || rx_byte == 8'h57 || rx_byte == 8'h58) begin
                             rx_cmd   <= rx_byte;
                             rx_state <= RX_HIGH_BYTE;
                         end
