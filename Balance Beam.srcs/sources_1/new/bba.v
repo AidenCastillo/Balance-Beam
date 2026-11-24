@@ -15,6 +15,8 @@ module BBa(
     input btnl,
     input btnr,
     input Echo,
+    input VRx,
+    input VRx_n,
     input UART_TXD_IN,
     output UART_TXD,
     output PWM,
@@ -113,8 +115,22 @@ module BBa(
 
     reg signed [64:0] target_pwm;
     
+    
+    //Analog Controller
+    wire [11:0] x_axis;
+wire [31:0] stick_pwm;
+
+    analog_stick STICK (
+    .clk100      (clk100),
+    .hold_center (sw[15]),
+    .vauxp       (VRx),
+    .vauxn       (VRx_n),
+    .x_axis      (x_axis),
+    .stick_pwm   (stick_pwm)
+);
+    
     wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid_pwm_input;
-    wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? PWM_TILT_NEAR : active_internal_drive;
+    wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? {32'd0, stick_pwm} : active_internal_drive;
     
     uart_telemetry_link u_uart_link (
         .clk              (clk100),
@@ -177,6 +193,7 @@ module BBa(
         .seg          (seg),
         .disp         (disp)
     );
+    
     //Have an error where ball was stuck when midpoint is changed, need to set recalibration
 
     always @(posedge clk100) begin
