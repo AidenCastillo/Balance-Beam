@@ -7,49 +7,46 @@
 
 //////////////////////////////////////////////////////////////////////////////////
 
-module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD_IN, LED, CPU_RESETN, VGA_R, VGA_G, VGA_B, VGA_HS, VGA_VS);
-    input clk100;
-    input [15:0] sw;
-    output  [7:0] seg;
-    output  [7:0] disp;
-    output PWM;
-    output Trig;
-    input Echo;
-    input btnc;
-    input btnl;
-    input btnr;
-    input UART_TXD_IN;
-    output UART_TXD;
-    output reg [7:0] LED;
-    input CPU_RESETN;
-    output [3:0] VGA_R, VGA_G, VGA_B;
-    output VGA_HS, VGA_VS;
+module BBa(
+    input clk100,
+    input CPU_RESETN,
+    input [15:0] sw,
+    input btnc,
+    input btnl,
+    input btnr,
+    input Echo,
+    input UART_TXD_IN,
+    output UART_TXD,
+    output PWM,
+    output Trig,
+    output reg [7:0] LED,
+    output  [7:0] seg,
+    output  [7:0] disp,
+    output [3:0] VGA_R, VGA_G, VGA_B,
+    output VGA_HS, VGA_VS
+);
 
     `include "bcd_utils.vh"
 
     localparam CLKS_PER_BIT = 10417;
+    localparam [31:0] TICKS_PER_CM = 32'd5800;
+    localparam [31:0] SAFE_MIN_TICKS = 32'd11600;  // 2.0 cm (2 * 5800)
+    localparam [31:0] SAFE_MAX_TICKS = 32'd330600; // 57.0 cm (57 * 5800)
+    localparam [31:0] MIN_VALID_TICKS = 32'd5800; //~ 0cm minimum range
+    localparam [31:0] MAX_VALID_TICKS = 32'd350000;// 60cm MAX range
+    localparam [31:0] SETPOINT_TICKS = 32'd171100; // Fallback: ~29.5cm center point (Needs to not change as it is the main center point value)
+
+    // Servo constants
+    localparam [63:0]  PWM_CENTER      = 64'd150_000;
+    localparam [63:0]  PWM_TILT_NEAR   = 64'd120_000;
+    localparam [63:0]  PWM_TILT_FAR    = 64'd180_000;
+    localparam [63:0]  PWM_PID_MIN     = 64'd140_000;
+    localparam [63:0]  PWM_PID_MAX     = 64'd160_000;
+
     // UART
     wire        uart_set_target;
     wire [31:0] uart_target_ticks;
 
-    uart_telemetry_link #(
-        .CLKS_PER_BIT(10417)
-    ) u_uart_link (
-        .clk              (clk100),
-        .rst_n            (CPU_RESETN),
-        .rx_serial        (UART_TXD_IN),
-        .tx_serial        (UART_TXD),
-        .send_telemetry   (sensor_valid),
-        .boot_state       (boot_state),
-        .calibration_done (calibration_done),
-        .echo_ticks       (RPeriod),
-        .target_ticks     (Modified_TICKS),
-        .active_pwm       (multiplexed_pwm_input[31:0]),
-        .target_valid     (uart_set_target),
-        .target_ticks_out (uart_target_ticks)
-    );
-
-    
     localparam [3:0] S_WAIT_SAMPLE = 4'h0,
                      S_CALIB_OR_GO = 4'h1,
                      S_CALC_ERROR  = 4'h2,
@@ -58,38 +55,30 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
                      S_SUM_PWM     = 4'h5,
                      S_CLAMP_OUT   = 4'h6;
 
+    wire reset_pulse;
+    wire btnr_press;
+    wire btnl_press;
+    wire sys_reset = !CPU_RESETN || reset_pulse;
 
-    reg [3:0] state = S_WAIT_SAMPLE;
-    reg RTrig;
     wire [31:0] RPeriod;
-    wire        sensor_valid;
+    wire sensor_valid;
+    reg sensor_valid_d = 1'b0;
+    wire sensor_pulse = sensor_valid && !sensor_valid_d;
 
-    ping_sensor u_sensor (
-        .clk          (clk100),
-        .rst          (reset_pulse),
-        .echo         (Echo),
-        .trig         (Trig),
-        .echo_ticks   (RPeriod),
-        .sample_valid (sensor_valid)
-    );
    
-// Echo timing is 58us / 10ns = 5800 Ticks = 1cm
-    reg [31:0] MIN_DIST_TICKS = 32'd11600;   // Fallback: ~2cm in clock cycles (2 * 5800) (TICKS were measured  by another an extra 10)
-    reg [31:0] MAX_BOUND_TICKS = 32'd330600; // Fallback: ~57cm in clock cycles (57 * 5800)
-    localparam [31:0] SETPOINT_TICKS  = 32'd171100; // Fallback: ~29.5cm center point (Needs to not change as it is the main center point value)
-    
+    // Echo timing is 58us / 10ns = 5800 Ticks = 1cm
+    reg [31:0] MIN_DIST_TICKS = SAFE_MIN_TICKS;   // Fallback: ~2cm in clock cycles (2 * 5800) (TICKS were measured  by another an extra 10)
+    reg [31:0] MAX_BOUND_TICKS = SAFE_MAX_TICKS; // Fallback: ~57cm in clock cycles (57 * 5800)
     reg [31:0] Modified_TICKS = SETPOINT_TICKS;
     
-    //Reading Checker: Max and MIN distance to be measure at 
-    parameter [31:0] MIN =  32'd5800; //~0cm minimum range
-    parameter [31:0] MAX = 32'd350000;// 60cm MAX range
-    
+    // Ball movement
     reg [7:0] Row_counter = 8'd10; // Amount of movement needed to set the ball midpoint
     reg center = 0; // ball Midpoint
     reg [7:0] Row = 0;
     
     
 
+    reg [3:0] state = S_WAIT_SAMPLE;
     reg [31:0] calib_timer = 0;
     reg [3:0]  boot_state = 0;
     reg [63:0] calib_pwm_output = 64'd150_000; // Center
@@ -114,14 +103,69 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     
 
     reg signed [64:0] target_pwm;
+    
+    wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid_pwm_input;
+    wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_internal_drive;
+    
+    uart_telemetry_link #(
+        .CLKS_PER_BIT(10417)
+    ) u_uart_link (
+        .clk              (clk100),
+        .rst_n            (CPU_RESETN),
+        .rx_serial        (UART_TXD_IN),
+        .tx_serial        (UART_TXD),
+        .send_telemetry   (sensor_valid),
+        .boot_state       (boot_state),
+        .calibration_done (calibration_done),
+        .echo_ticks       (RPeriod),
+        .target_ticks     (Modified_TICKS),
+        .active_pwm       (multiplexed_pwm_input[31:0]),
+        .target_valid     (uart_set_target),
+        .target_ticks_out (uart_target_ticks)
+    );
 
-    // High and Low changing increments
-    wire [31:0] Low = MIN_DIST_TICKS  + 32'd5800;
-    wire [31:0] High = MAX_BOUND_TICKS - 32'd5800;
-    localparam [31:0] SAFE_MIN_TICKS = 32'd11600;  // 2.0 cm (2 * 5800)
-    localparam [31:0] SAFE_MAX_TICKS = 32'd330600; // 57.0 cm (57 * 5800)
+    ping_sensor u_sensor (
+        .clk          (clk100),
+        .rst          (reset_pulse),
+        .echo         (Echo),
+        .trig         (Trig),
+        .echo_ticks   (RPeriod),
+        .sample_valid (sensor_valid)
+    );
 
-     
+    ///---------Moving Ball Center
+    button_pulse BR (.clk100(clk100), .button(btnr), .pulse(btnr_press));
+    button_pulse BL (.clk100(clk100), .button(btnl), .pulse(btnl_press));
+    button_pulse BC (.clk100(clk100), .button(btnc), .pulse(reset_pulse));
+
+
+    vga_wrapper u_vga (
+        .clk100         (clk100),
+        .rst_n          (CPU_RESETN),
+        .sample_trigger (sensor_valid),
+        .echo_ticks     (RPeriod),
+        .target_ticks   (Modified_TICKS),
+        .VGA_R          (VGA_R),
+        .VGA_G          (VGA_G),
+        .VGA_B          (VGA_B),
+        .VGA_HS         (VGA_HS),
+        .VGA_VS         (VGA_VS)
+    );
+
+    PWM_Gen IN105 (.clk100(clk100), .Input(multiplexed_pwm_input), .PWM_Pulse(PWM));
+
+    telemetry_display #(
+        .ECHO_MIN_VALID  (MIN_VALID_TICKS),
+        .ECHO_MAX_VALID  (MAX_VALID_TICKS),
+        .ANGLE_CALIB_Q16 (16'sd982)
+    ) u_display (
+        .clk100       (clk100),
+        .sample_valid (sensor_valid),
+        .echo_ticks   (RPeriod),
+        .active_pwm   (multiplexed_pwm_input[31:0]),
+        .seg          (seg),
+        .disp         (disp)
+    );
     //Have an error where ball was stuck when midpoint is changed, need to set recalibration
 
     always @(posedge clk100) begin
@@ -138,55 +182,29 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
                 Modified_TICKS <= uart_target_ticks;
         end
         else if (btnr_press) begin // Increases setpoint by 1 cm up to 57.0 cm
-            if (Modified_TICKS + 32'd5800 <= SAFE_MAX_TICKS)
-                Modified_TICKS <= Modified_TICKS + 32'd5800;
+            if (Modified_TICKS + TICKS_PER_CM <= SAFE_MAX_TICKS)
+                Modified_TICKS <= Modified_TICKS + TICKS_PER_CM;
         end
         else if (btnl_press) begin // Decreases setpoint by 1 cm down to 2.0 cm
-            if (Modified_TICKS >= SAFE_MIN_TICKS + 32'd5800)
-                Modified_TICKS <= Modified_TICKS - 32'd5800;
+            if (Modified_TICKS >= SAFE_MIN_TICKS + TICKS_PER_CM)
+                Modified_TICKS <= Modified_TICKS - TICKS_PER_CM;
         end
     end
-
-    wire reset_pulse;
     
-    
-    ///---------Moving Ball Center
-    wire btnr_press;
-    wire btnl_press;
-    button_pulse BR (clk100, btnr, btnr_press);
-    button_pulse BL (clk100, btnl, btnl_press);
-    button_pulse BC (.clk100(clk100), .button(btnc), .pulse(reset_pulse));
-
-    initial begin
-        last_error <= 33'h0;
-        i_accumulator <= 40'h0;
-    end
-
-    vga_wrapper u_vga (
-        .clk100         (clk100),
-        .rst_n          (CPU_RESETN),
-        .sample_trigger (sensor_valid),
-        .echo_ticks     (RPeriod),
-        .target_ticks   (Modified_TICKS),
-        .VGA_R          (VGA_R),
-        .VGA_G          (VGA_G),
-        .VGA_B          (VGA_B),
-        .VGA_HS         (VGA_HS),
-        .VGA_VS         (VGA_VS)
-    );
-    
+    // Main state machine
     always @(posedge clk100) begin
-                //Resets entire ball location along with the changed values
+        sensor_valid_d <= sensor_valid;
+        //Resets entire ball location along with the changed values
         if (reset_pulse) begin
             state            <= S_WAIT_SAMPLE;
             calibration_done <= 1'b0;
             boot_state       <= 4'd0;
             calib_timer      <= 32'd0;
-            calib_pwm_output <= 64'd150_000;
-            MIN_DIST_TICKS   <= 32'd11600;
-            MAX_BOUND_TICKS  <= 32'd330600;
+            calib_pwm_output <= PWM_CENTER;
+            MIN_DIST_TICKS   <= SAFE_MIN_TICKS;
+            MAX_BOUND_TICKS  <= SAFE_MAX_TICKS;
 
-            pid_pwm_input    <= 64'd150_000;
+            pid_pwm_input    <= PWM_CENTER;
             last_error       <= 33'sd0;
             i_accumulator    <= 40'sd0;
             error            <= 33'sd0;
@@ -194,33 +212,33 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
             center           <= 1'b0;
         end else begin
             case (state)
-                S_WAIT_SAMPLE: begin                       // init trigger
-                    if (sensor_valid)
+                S_WAIT_SAMPLE: begin // init trigger
+                    if (sensor_pulse)
                         state <= S_CALIB_OR_GO;
                 end
 
-                S_CALIB_OR_GO:                       // calibration, then hand off to control
+                S_CALIB_OR_GO: // calibration, then hand off to control
                     if (!calibration_done) begin
                         calib_timer <= calib_timer + 32'd6_000_000;
                         case (boot_state)
                             4'd0: begin
-                                calib_pwm_output <= 64'd120_000;           // tilt toward sensor
+                                calib_pwm_output <= PWM_TILT_NEAR;           // tilt toward sensor
                                 if (calib_timer >= 32'd400_000_000) begin
                                     calib_timer <= 0; boot_state <= 4'd1;
                                 end
                             end
                             4'd1: begin
-                                if (RPeriod > MIN) MIN_DIST_TICKS <= RPeriod + 32'd5800;
+                                if (RPeriod > MIN_VALID_TICKS) MIN_DIST_TICKS <= RPeriod + TICKS_PER_CM;
                                 calib_timer <= 0; boot_state <= 4'd2;
                             end
                             4'd2: begin
-                                calib_pwm_output <= 64'd180_000;           // tilt away from sensor
+                                calib_pwm_output <= PWM_TILT_FAR;           // tilt away from sensor
                                 if (calib_timer >= 32'd400_000_000) begin
                                     calib_timer <= 0; boot_state <= 4'd3;
                                 end
                             end
                             4'd3: begin
-                                if (RPeriod > MIN) MAX_BOUND_TICKS <= RPeriod - 32'd5800;
+                                if (RPeriod > MIN_VALID_TICKS) MAX_BOUND_TICKS <= RPeriod - TICKS_PER_CM;
                                 calib_timer <= 0; boot_state <= 4'd4;
                             end
                             4'd4: begin
@@ -237,7 +255,7 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
             
                 // ---- Extra cases to keep the ball to be measuring----
                 S_CALC_ERROR: begin                       // error = setpoint - position
-                    if (RPeriod > MIN && RPeriod < MAX) begin
+                    if (RPeriod > MIN_VALID_TICKS && RPeriod < MAX_VALID_TICKS) begin
                         error <= $signed({1'b0, Modified_TICKS}) - $signed({1'b0, RPeriod});
                         state <= S_CALC_P;
                     end
@@ -281,22 +299,4 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
             endcase
         end
     end
-
-    wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid_pwm_input;
-    wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_internal_drive;
-
-    PWM_Gen IN105 (clk100, multiplexed_pwm_input, PWM);
-
-    telemetry_display #(
-        .ECHO_MIN_VALID  (MIN),
-        .ECHO_MAX_VALID  (MAX),
-        .ANGLE_CALIB_Q16 (16'sd982)
-    ) u_display (
-        .clk100       (clk100),
-        .sample_valid (sensor_valid),
-        .echo_ticks   (RPeriod),
-        .active_pwm   (multiplexed_pwm_input[31:0]),
-        .seg          (seg),
-        .disp         (disp)
-    );
 endmodule
