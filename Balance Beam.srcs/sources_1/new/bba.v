@@ -43,6 +43,10 @@ module BBa(
     localparam [63:0]  PWM_PID_MIN     = 64'd140_000;
     localparam [63:0]  PWM_PID_MAX     = 64'd160_000;
 
+    // Integral Anti-Windup Limits
+    localparam signed [32:0] I_ZONE_TICKS = 33'sd87000; // Only integrate within +/- 15 cm
+    localparam signed [39:0] I_ACCUM_MAX  = 40'sd2_500_000; // Max integrator windup
+
     // UART
     wire        uart_set_target;
     wire [31:0] uart_target_ticks;
@@ -105,7 +109,7 @@ module BBa(
     reg signed [64:0] target_pwm;
     
     wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid_pwm_input;
-    wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_internal_drive;
+    wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? PWM_TILT_NEAR : active_internal_drive;
     
     uart_telemetry_link #(
         .CLKS_PER_BIT(10417)
@@ -266,16 +270,28 @@ module BBa(
                     p_term     <= (error * $signed({1'b0, Kp_scaled})) >>> 8;
                     error_diff <= error - last_error;
                     total_err    <= error[32] ? -error : error;  //Will store the value if the 32bit is 1 or 0
+                    // Conditional Integration with Anti-Windup Clamping
+                    if (error > -I_ZONE_TICKS && error < I_ZONE_TICKS) begin
+                        if (i_accumulator + error > I_ACCUM_MAX)
+                            i_accumulator <= I_ACCUM_MAX;
+                        else if (i_accumulator + error < -I_ACCUM_MAX)
+                            i_accumulator <= -I_ACCUM_MAX;
+                        else
+                            i_accumulator <= i_accumulator + error;
+                    end else begin
+                        i_accumulator <= 40'sd0;
+                    end
                     state  <= S_CALC_D;
                 end
 
                 S_CALC_D: begin
                     d_term    <= (error_diff * $signed({1'b0, Kd_scaled})) >>> 8;
+                    i_term    <= (i_accumulator * $signed({1'b0, Ki_scaled})) >>> 12;
                     state <= S_SUM_PWM;
                 end
 
                 S_SUM_PWM: begin
-                    target_pwm <= $signed(65'd150_000) + p_term + d_term;
+                    target_pwm <= $signed(65'd150_000) + p_term + i_term + d_term;
                     state  <= S_CLAMP_OUT;
                 end
 

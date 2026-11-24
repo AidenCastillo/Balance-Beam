@@ -219,7 +219,12 @@ module uart_telemetry_link #(
     input  wire [31:0] active_pwm,
 
     output reg         target_valid = 1'b0,
-    output wire [31:0] target_ticks_out
+    output wire [31:0] target_ticks_out,
+
+    output reg kp_valid = 1'b0,
+    output reg ki_valid = 1'b0,
+    output reg kd_valid = 1'b0,
+    output wire [31:0] gain_out
 );
     wire       rx_dv;
     wire [7:0] rx_byte;
@@ -250,36 +255,52 @@ module uart_telemetry_link #(
                      RX_HIGH_BYTE = 2'd1,
                      RX_LOW_BYTE  = 2'd2;
 
-    reg [1:0]  rx_state      = RX_WAIT_SYNC;
-    reg [15:0] rx_target_raw = 16'd0;
+    reg [1:0] rx_state = RX_WAIT_SYNC;
+    reg [7:0] rx_cmd = 8'h00;
+    reg [15:0] rx_data = 16'd0;
 
     // Scale 16-bit incoming value back up by 8 (<< 3) to match 100 MHz ticks
-    assign target_ticks_out = {13'd0, rx_target_raw, 3'b000};
+    assign target_ticks_out = {13'd0, rx_data, 3'b000};
+    assign gain_out = {16'd0, rx_data};
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             rx_state      <= RX_WAIT_SYNC;
-            rx_target_raw <= 16'd0;
+            rx_data       <= 16'd0;
+            rx_cmd        <= 8'h00;
             target_valid  <= 1'b0;
+            kp_valid      <= 1'b0;
+            ki_valid      <= 1'b0;
+            kd_valid      <= 1'b0;
         end else begin
             target_valid <= 1'b0; // Single-cycle strobe
+            kp_valid     <= 1'b0;
+            ki_valid     <= 1'b0;
+            kd_valid     <= 1'b0;
 
             if (rx_dv) begin
                 case (rx_state)
                     RX_WAIT_SYNC: begin
-                        if (rx_byte == 8'h55)
+                        if (rx_byte == 8'h55 || rx_byte == 8'h56 || rx_byte == 8'h57) begin
+                            rx_cmd   <= rx_byte;
                             rx_state <= RX_HIGH_BYTE;
+                        end
                     end
 
                     RX_HIGH_BYTE: begin
-                        rx_target_raw[15:8] <= rx_byte;
-                        rx_state            <= RX_LOW_BYTE;
+                        rx_data[15:8] <= rx_byte;
+                        rx_state      <= RX_LOW_BYTE;
                     end
 
                     RX_LOW_BYTE: begin
-                        rx_target_raw[7:0] <= rx_byte;
-                        target_valid       <= 1'b1;
-                        rx_state           <= RX_WAIT_SYNC;
+                        rx_data[7:0] <= rx_byte;
+                        case (rx_cmd)
+                            8'h55: target_valid <= 1'b1;
+                            8'h56: kp_valid     <= 1'b1;
+                            8'h57: ki_valid     <= 1'b1;
+                            8'h58: kd_valid     <= 1'b1;
+                        endcase
+                        rx_state <= RX_WAIT_SYNC;
                     end
 
                     default: rx_state <= RX_WAIT_SYNC;

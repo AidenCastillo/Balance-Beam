@@ -4,7 +4,7 @@ import threading
 import time
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
-from matplotlib.widgets import Button, TextBox
+from matplotlib.widgets import Button, TextBox, Slider
 
 UART_PORT = 'COM3'
 UART_BAUD = 9600
@@ -28,6 +28,7 @@ BOOT_STAGE_MAP = {
 }
 
 data_lock = threading.Lock()
+serial_tx_lock = threading.Lock()
 latest_pos_ticks = 17110
 latest_target_ticks = 17110
 latest_pwm_ticks = 150000
@@ -50,7 +51,6 @@ def uart_polling_thread():
                 if ser.in_waiting > 0:
                     rx_buffer.extend(ser.read(ser.in_waiting))
 
-                    # Look for 8-byte aligned frames starting with 0xAA
                     while len(rx_buffer) >= 8:
                         if rx_buffer[0] != 0xAA:
                             rx_buffer.pop(0)
@@ -59,7 +59,6 @@ def uart_polling_thread():
                         packet = rx_buffer[:8]
                         del rx_buffer[:8]
 
-                        # Unpack Big-Endian: Header(B), Flags(B), Pos(H), Target(H), PWM_Div4(H)
                         _, flags, pos_ticks, target_ticks, pwm_scaled = struct.unpack('>BBHHH', packet)
 
                         boot_state = (flags >> 4) & 0x0F
@@ -82,15 +81,15 @@ def uart_polling_thread():
 thread = threading.Thread(target=uart_polling_thread, daemon=True)
 thread.start()
 
-fig = plt.figure(figsize=(14, 8.5))
+# Extra bottom margin to fit PID sliders cleanly
+fig = plt.figure(figsize=(14, 9.2))
 gs = fig.add_gridspec(2, 2, width_ratios=[2.8, 1.2], height_ratios=[1, 1])
-plt.subplots_adjust(bottom=0.20, right=0.95, wspace=0.25, hspace=0.28)
+plt.subplots_adjust(bottom=0.28, right=0.95, wspace=0.25, hspace=0.28)
 fig.suptitle('FPGA Ball & Beam PID Telemetry Dashboard', fontsize=14, fontweight='bold')
 
 ax1 = fig.add_subplot(gs[0, 0])
 ax2 = fig.add_subplot(gs[1, 0], sharex=ax1)
 
-# Right-hand System Monitor Panel
 ax3 = fig.add_subplot(gs[:, 1])
 ax3.axis('off')
 ax3.patch.set_facecolor('#f7f9fa')
@@ -103,7 +102,6 @@ text_pwm     = ax3.text(0.05, 0.46, "", fontsize=11, color='forestgreen', fontwe
 text_stage   = ax3.text(0.05, 0.30, "", fontsize=11, color='#d35400', fontweight='bold')
 text_note    = ax3.text(0.05, 0.14, "Hardware Override:\nSW[15] = Force Tilt Down\nCPU_RESETN = Re-Calibrate", fontsize=9.5, color='#7f8c8d')
 
-# Top Plot: Ball Position vs Target Setpoint (cm)
 line_pos, = ax1.plot([], [], label='Ball Position (cm)', color='royalblue', lw=2)
 line_target, = ax1.plot([], [], label='Target Setpoint (cm)', color='firebrick', linestyle='--', lw=1.8)
 ax1.set_ylabel('Distance from Sensor (cm)')
@@ -111,7 +109,6 @@ ax1.set_ylim(0, 62)
 ax1.grid(True, alpha=0.3)
 ax1.legend(loc='upper right')
 
-# Bottom Plot: Servo PWM Output (ms)
 line_pwm, = ax2.plot([], [], label='Servo PWM Pulse (ms)', color='forestgreen', lw=2)
 ax2.axhline(1.50, color='gray', linestyle=':', lw=1, label='Level Center (1.50 ms)')
 ax2.set_ylabel('Servo Pulse Width (ms)')
@@ -120,38 +117,53 @@ ax2.set_ylim(0.95, 2.05)
 ax2.grid(True, alpha=0.3)
 ax2.legend(loc='upper right')
 
-# Control Buttons
-ax_pause = plt.axes([0.12, 0.06, 0.14, 0.045])
+# Helper to send 3-byte UART commands safely
+def send_uart_cmd(header_byte, value_u16, label=""):
+    if not (ser and ser.is_open):
+        print("Serial port not connected.")
+        return
+    val = max(0, min(65535, int(round(value_u16))))
+    cmd_packet = struct.pack('>BH', header_byte, val)
+    with serial_tx_lock:
+        ser.write(cmd_packet)
+    if label:
+        print(f"Sent {label}: {val} (Header 0x{header_byte:02X})")
+
+# Control Buttons & Target TextBox
+ax_pause = plt.axes([0.12, 0.17, 0.14, 0.04])
 btn_pause = Button(ax_pause, 'PAUSE / RESUME', color='#34495e', hovercolor='#2c3e50')
 btn_pause.label.set_color('white')
 btn_pause.label.set_weight('bold')
 
-ax_clear = plt.axes([0.28, 0.06, 0.14, 0.045])
+ax_clear = plt.axes([0.28, 0.17, 0.14, 0.04])
 btn_clear = Button(ax_clear, 'CLEAR GRAPH', color='#e67e22', hovercolor='#d35400')
 btn_clear.label.set_color('white')
 btn_clear.label.set_weight('bold')
 
 def send_target_cm(text):
-    if not (ser and ser.is_open):
-        print("Serial port not connected.")
-        return
     try:
         cm_val = float(text)
-        # Convert cm to scaled ticks (ticks / 8)
         scaled_ticks = int(round((cm_val + SENSOR_OFFSET_CM) * TICKS_PER_CM))
-        scaled_ticks = max(0, min(65535, scaled_ticks))
-
-        # Pack Big-Endian: 0x55 Header + 16-bit unsigned integer
-        cmd_packet = struct.pack('>BH', 0x55, scaled_ticks)
-        ser.write(cmd_packet)
-        print(f"Sent new target: {cm_val:.1f} cm ({scaled_ticks} scaled ticks)")
+        send_uart_cmd(0x55, scaled_ticks, f"Target {cm_val:.1f} cm")
     except ValueError:
         print(f"Invalid number entered: '{text}'")
 
-ax_textbox = plt.axes([0.55, 0.06, 0.12, 0.045])
+ax_textbox = plt.axes([0.55, 0.17, 0.12, 0.04])
 txt_target = TextBox(ax_textbox, 'Set Target (cm): ', initial='29.5')
 txt_target.on_submit(send_target_cm)
 
+# Live PID Gain Sliders
+ax_kp = plt.axes([0.18, 0.11, 0.49, 0.025])
+ax_ki = plt.axes([0.18, 0.07, 0.49, 0.025])
+ax_kd = plt.axes([0.18, 0.03, 0.49, 0.025])
+
+slider_kp = Slider(ax_kp, 'Kp_scaled ', 0, 150, valinit=30, valstep=1, color='royalblue')
+slider_ki = Slider(ax_ki, 'Ki_scaled ', 0, 50,  valinit=4,  valstep=1, color='darkviolet')
+slider_kd = Slider(ax_kd, 'Kd_scaled ', 0, 250, valinit=90, valstep=1, color='forestgreen')
+
+slider_kp.on_changed(lambda val: send_uart_cmd(0x56, val, "Kp_scaled"))
+slider_ki.on_changed(lambda val: send_uart_cmd(0x57, val, "Ki_scaled"))
+slider_kd.on_changed(lambda val: send_uart_cmd(0x58, val, "Kd_scaled"))
 
 def toggle_pause(event):
     global is_paused
@@ -186,11 +198,10 @@ def update(frame):
         curr_pwm_ticks = latest_pwm_ticks
         curr_stage = latest_stage
 
-    # Convert 100MHz FPGA ticks to physical units
     pos_cm = (curr_pos_ticks / TICKS_PER_CM) - SENSOR_OFFSET_CM
     target_cm = (curr_target_ticks / TICKS_PER_CM) - SENSOR_OFFSET_CM
     error_cm = target_cm - pos_cm
-    pwm_ms = curr_pwm_ticks / 100000.0  # 100,000 ticks = 1.0 ms; 200,000 ticks = 2.0 ms
+    pwm_ms = curr_pwm_ticks / 100000.0
 
     global_time_step += 1
     time_data.append(global_time_step)
@@ -222,6 +233,23 @@ def update(frame):
 ani = animation.FuncAnimation(
     fig, update, init_func=init, blit=False, interval=50, cache_frame_data=False
 )
+
+# Auto-maximize window across common Matplotlib backends
+mng = plt.get_current_fig_manager()
+try:
+    # Works for TkAgg backend (default on Windows)
+    mng.window.state('zoomed')
+except Exception:
+    try:
+        # Works for Qt5Agg / Qt6Agg backends
+        mng.window.showMaximized()
+    except Exception:
+        try:
+            # Works for WXAgg backend
+            mng.frame.Maximize(True)
+        except Exception:
+            pass
+
 plt.show()
 
 if ser and ser.is_open:
