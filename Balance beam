@@ -1,0 +1,53 @@
+`timescale 1ns / 1ps
+
+module Ping_Filter(
+    input wire clk100,
+    input wire reset,
+    input wire sample_ready,          // Pulse high for 1 clock cycle when a new measurement finishes
+    input wire [31:0] raw_period,     // Raw Echo high count from your PING state machine
+    output reg [31:0] filtered_period // Clean, averaged output for Display & PID
+);
+
+    // Tune these bounds to match the physical length of your tube (at 100MHz: 1 inch ≈ 14,800 ticks)
+    parameter MIN_VALID = 32'd10_000;   // ~0.7 inches (filters close crosstalk)
+    parameter MAX_VALID = 32'd300_000;  // ~20 inches (filters missed/out-of-bounds echoes)
+
+    reg [31:0] s0, s1, s2, s3;
+    wire [33:0] sum;
+    wire is_valid;
+
+    // Check if the incoming measurement is physically possible inside the tube
+    assign is_valid = (raw_period >= MIN_VALID) && (raw_period <= MAX_VALID);
+    assign sum = s0 + s1 + s2 + s3;
+
+    initial begin
+        s0 = 32'd150_000;
+        s1 = 32'd150_000;
+        s2 = 32'd150_000;
+        s3 = 32'd150_000;
+        filtered_period = 32'd150_000;
+    end
+
+    always @(posedge clk100) begin
+        if (reset) begin
+            s0 <= 32'd150_000;
+            s1 <= 32'd150_000;
+            s2 <= 32'd150_000;
+            s3 <= 32'd150_000;
+            filtered_period <= 32'd150_000;
+        end
+        else if (sample_ready) begin
+            if (is_valid) begin
+                // Shift valid sample into the 4-tap window
+                s3 <= s2;
+                s2 <= s1;
+                s1 <= s0;
+                s0 <= raw_period;
+                // Output average of the 4 valid samples (divide by 4 via right-shift)
+                filtered_period <= (raw_period + s0 + s1 + s2) >> 2;
+            end
+            // If !is_valid, ignore raw_period and hold the last good filtered_period
+        end
+    end
+
+endmodule
