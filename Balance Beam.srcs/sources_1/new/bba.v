@@ -77,7 +77,8 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
                     if (State == 4'h2 && !w_tx_active) begin
                         tx_packet <= {
                             8'hAA,                                      // Byte 0: Sync Header
-                            {boot_state, calibration_done, 3'b000},     // Byte 1: Status Flags
+                            {boot_state, calibration_done,              // Byte 1: Status Flags
+                             (kick_count != 0), i_enable, i_adding},    //   low bits: bump, I on, I adding
                             RPeriod[18:3],                              // Bytes 2-3: Actual Ball Ticks / 8
                             Modified_TICKS[18:3],                       // Bytes 4-5: Target Setpoint Ticks / 8
                             pwm_scaled_16                               // Bytes 6-7: Servo PWM / 4
@@ -180,14 +181,67 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     reg [63:0] pid_pwm_input = 64'd150_000;
 
     wire [31:0] Kp_scaled = 32'd030; // Equivalent to Kp = 0.25 (scaled by 256)
-    wire [31:0] Ki_scaled = 32'd004;
-    wire [31:0] Kd_scaled = 32'd090; // incremented kd to not let ball overshoot (Still updating values, temporary fix) 
-    
+    // Kd picked with sw[9:8] so it can be tuned without a rebuild:
+    // 00 = 90 (old value), 01 = 110, 10 = 130, 11 = 150 (all /256)
+    wire [31:0] Kd_scaled = (sw[9:8] == 2'd0) ? 32'd090 :
+                            (sw[9:8] == 2'd1) ? 32'd110 :
+                            (sw[9:8] == 2'd2) ? 32'd130 : 32'd150;
+
     reg signed [32:0] error;
     reg signed [64:0] p_term;
 
+    // ---------------------------------------------------------------
+    // Issue #4: Integral term, with anti-windup
+    // The old I term added the error every sample and could store up to
+    // +-3125 PWM, so it kept pushing after the ball passed the center and
+    // the ball swung side to side. This version only lets the I term learn
+    // a small, slow correction (servo not level, friction near the center):
+    //   * sw[14] up turns the I term on. Down = same PD as before.
+    //   * It only adds up while the ball is within I_BAND of the setpoint
+    //     AND moving slowly. While the ball is swinging through the center
+    //     it is held, which is what stops the overshoot.
+    //   * Held while the stuck-ball bump is active, and while the output is
+    //     pinned at the PID clamp in the same direction (no windup).
+    //   * Held (not added to) inside I_DEAD, about one sensor step. The sensor
+    //     can't tell positions closer than that apart, and adding up its noise
+    //     there made the beam slowly rock back and forth.
+    //   * Cleared when the ball is farther than I_CLEAR_BAND, when sw[14]
+    //     goes down, and on BTNC.
+    //   * Capped so the I term can never be more than I_MAX_PWM.
+    // i_term = i_accumulator * Ki / 4096   (one add per ~60 ms sample)
+    // Tuning: sw[12:11] picks Ki = KI_BASE x1, x2, x4, x8 without a rebuild.
+    //   With KI_BASE = 8, a steady 1 cm error grows the I term by ~11 PWM per
+    //   sample (~190 PWM/s) at x1. The cap shrinks as Ki grows so the max
+    //   I term stays I_MAX_PWM.
+    // LEDs: 0 = I on, 1 = adding up, 2 = held, 3 = at the cap, 4 = bump,
+    //       7 = ball centered.
+    // ---------------------------------------------------------------
+    localparam [7:0]         KI_BASE      = 8'd8;        // Ki = 8/4096 at sw[12:11] = 00
+    localparam integer       I_SHIFT      = 12;          // Ki scale (4096)
+    localparam integer       I_MAX_PWM    = 2_000;       // most the I term can add (PWM ticks)
+    localparam signed [39:0] I_ACC_BASE   = (I_MAX_PWM << I_SHIFT) / KI_BASE; // cap at x1
+    localparam signed [32:0] I_BAND       = 33'sd17_400; // 3 cm: only learn this close to the setpoint
+    localparam signed [32:0] I_DEAD       = 33'sd3_500;  // 0.6 cm: close enough, hold
+    localparam signed [32:0] I_CLEAR_BAND = 33'sd34_800; // 6 cm: farther than this, start over
+    localparam [31:0]        I_MOVE_TICKS = 32'd2_900;   // moved > 0.5 cm in one sample = moving, hold
+
+    wire        i_enable  = sw[14];
+    wire [1:0]  ki_sel    = sw[12:11];
+    wire [7:0]  Ki_scaled = KI_BASE << ki_sel;
+    wire signed [39:0] i_acc_lim = I_ACC_BASE >>> ki_sel;
+
     reg signed [39:0] i_accumulator;
-    reg signed [32:0] i_term;
+    reg signed [32:0] i_term = 0;
+    reg i_adding = 0, i_holding = 0, i_capped = 0;
+
+    // |error| and the next accumulator value, clamped to +-i_acc_lim
+    wire signed [32:0] abs_error = error[32] ? -error : error;
+    wire signed [40:0] i_acc_sum = i_accumulator + error;
+    wire signed [40:0] i_acc_next = (i_acc_sum >  i_acc_lim) ?  i_acc_lim :
+                                    (i_acc_sum < -i_acc_lim) ? -i_acc_lim : i_acc_sum;
+    wire signed [39:0] i_acc_held = (i_accumulator >  i_acc_lim) ?  i_acc_lim :
+                                    (i_accumulator < -i_acc_lim) ? -i_acc_lim : i_accumulator;
+    wire signed [47:0] i_product  = i_accumulator * $signed({1'b0, Ki_scaled});
 
     reg signed [64:0] d_term;
     reg signed [32:0] last_error;
@@ -195,7 +249,53 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     reg signed [32:0] total_err; //Error value being stored
     
 
-    reg signed [64:0] target_pwm;
+    reg signed [64:0] target_pwm = 65'sd150_000;
+
+    // Beam level trim. Logged on the real beam: around 150k, a ball pushed from
+    // the sensor end swung 11 to 16 cm past center but only 4 to 8 cm from the far
+    // end. Around 148.5k it flipped: 11 to 14 cm from the far end, ~4 cm from the
+    // sensor end. So the beam's true level sits between the two, and the PID works
+    // around LEVEL_PWM (the clamp stays +-PWM_SPAN around it). Calibration still
+    // uses 150k. If one side swings much more than the other, nudge this.
+    localparam [63:0] LEVEL_PWM = 64'd149_250;
+    localparam [63:0] PWM_SPAN  = 64'd10_000;
+    localparam signed [64:0] PWM_HI = $signed({1'b0, LEVEL_PWM + PWM_SPAN});
+    localparam signed [64:0] PWM_LO = $signed({1'b0, LEVEL_PWM - PWM_SPAN});
+
+    // ---------------------------------------------------------------
+    // Servo jitter fix: with the bump off the beam buzzed up and down a little.
+    // The sensor reading wobbles by a few mm, and Kd turns each 1 mm wobble
+    // into ~2 us of servo pulse, which is enough to make the servo twitch.
+    //   * D term uses the average of the last two error changes, and changes
+    //     smaller than D_NOISE count as zero.
+    //   * Output deadband: the servo command only moves when the new value
+    //     differs from the current one by OUT_DEADBAND or more.
+    //   * sw[10] up turns both off (old behavior) so you can compare.
+    // ---------------------------------------------------------------
+    localparam signed [33:0] D_NOISE      = 34'sd1_160;  // 2 mm change per sample = noise
+    localparam [17:0]        OUT_DEADBAND = 18'd250;     // 2.5 us of servo pulse
+    wire smooth_on = ~sw[10];
+
+    // Sensor noise near rest: logged on the real beam, a ball sitting still reads
+    // up to 3 different values ~1.3 cm apart (e.g. 175.0k, 179.6k, 182.6k ticks),
+    // in random order. Median of 3 can't hide that, and every jump moved the servo
+    // ~14 us (that was the buzzing). So the controller uses a smoothed position:
+    // each sample moves it 1/4 of the way to the new median (this averages the
+    // noise out while the ball sits still). If the reading is more than POS_JUMP
+    // away, the ball is really moving, so it jumps straight to the new value and
+    // adds no lag. Tested offline on the logged data: ~5x fewer servo changes at
+    // rest and no added delay during a fast roll. sw[10] up turns this off too.
+    localparam [31:0] POS_JUMP    = 32'd8_700; // 1.5 cm: real move, take it now
+    reg  [31:0] pos_used = 0;   // position the controller uses
+    wire [31:0] pos_jump = (ball_pos > pos_used) ? (ball_pos - pos_used) : (pos_used - ball_pos);
+
+    reg signed [32:0] prev_diff = 0;   // last sample's error change
+    reg signed [32:0] d_in      = 0;   // what the D term uses
+    reg        [63:0] pwm_next  = 64'd150_000; // clamped command before the deadband
+    wire signed [33:0] diff_avg = ($signed({error_diff[32], error_diff}) + $signed({prev_diff[32], prev_diff})) >>> 1;
+    // Commands are always 120k-180k, so 18 bits is enough (keeps this short for timing)
+    wire        [17:0] pwm_step = (pwm_next[17:0] > pid_pwm_input[17:0]) ? (pwm_next[17:0] - pid_pwm_input[17:0])
+                                                                       : (pid_pwm_input[17:0] - pwm_next[17:0]);
     
     // Reset Button Setup(BTNC)
     reg button = 0;
@@ -371,24 +471,66 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         // ---- Extra cases to keep the ball to be measuring----
         4'h3: begin                       // error = setpoint - filtered position
             if (RPeriod > MIN && RPeriod < MAX) begin
-                ball_pos  = median3(ping_hist0, ping_hist1, ping_hist2);
-                error     <= $signed({1'b0, Modified_TICKS}) - $signed({1'b0, ball_pos});
-                pos_delta <= (ball_pos > last_pos) ? (ball_pos - last_pos) : (last_pos - ball_pos);
-                last_pos  <= ball_pos;
-                NextState <= 4'h4;
+                ball_pos  <= median3(ping_hist0, ping_hist1, ping_hist2);
+                NextState <= 4'hA;
             end
             else NextState <= 4'h0;       // Error:re-measure entirely
+        end
+
+        4'hA: begin                       // step filter (see "Sensor step flicker" above)
+            if (!smooth_on || pos_jump > POS_JUMP)
+                pos_used <= ball_pos;
+            else if (ball_pos > pos_used)
+                pos_used <= pos_used + (pos_jump >> 2);
+            else
+                pos_used <= pos_used - (pos_jump >> 2);
+            NextState <= 4'hB;
+        end
+
+        4'hB: begin
+            error     <= $signed({1'b0, Modified_TICKS}) - $signed({1'b0, pos_used});
+            pos_delta <= (pos_used > last_pos) ? (pos_used - last_pos) : (last_pos - pos_used);
+            last_pos  <= pos_used;
+            NextState <= 4'h4;
         end
 
         4'h4: begin
             p_term     <= (error * $signed({1'b0, Kp_scaled})) >>> 8;
             error_diff <= error - last_error;
             total_err    <= error[32] ? -error : error;  //Will store the value if the 32bit is 1 or 0
+
+            // Integral (issue #4). target_pwm still holds last sample's output here.
+            i_adding  <= 1'b0;
+            i_holding <= 1'b0;
+            if (!i_enable || abs_error > I_CLEAR_BAND) begin
+                i_accumulator <= 40'sd0;                       // off or far away: start over
+            end
+            else if (kick_count != 0                               // bump is driving the beam
+                     || abs_error > I_BAND                         // not close enough yet
+                     || pos_delta > I_MOVE_TICKS                   // ball still rolling
+                     || abs_error < I_DEAD                         // close enough: hold, don't hunt
+                     || (target_pwm > PWM_HI && !error[32])        // pinned high, wants higher
+                     || (target_pwm < PWM_LO &&  error[32])) begin // pinned low, wants lower
+                i_accumulator <= i_acc_held;                   // hold (re-cap if Ki was raised)
+                i_holding     <= 1'b1;
+            end
+            else begin
+                i_accumulator <= i_acc_next[39:0];
+                i_adding      <= 1'b1;
+            end
             NextState  <= 4'h5;
         end
 
         4'h5: begin
-            d_term    <= (error_diff * $signed({1'b0, Kd_scaled})) >>> 8;
+            if (!smooth_on)
+                d_in <= error_diff;
+            else if (diff_avg < D_NOISE && diff_avg > -D_NOISE)
+                d_in <= 33'sd0;
+            else
+                d_in <= diff_avg[32:0];
+            prev_diff <= error_diff;
+            i_term    <= i_product >>> I_SHIFT;
+            i_capped  <= (i_accumulator >= i_acc_lim) || (i_accumulator <= -i_acc_lim);
 
             // Stuck-ball detection for the bump
             if (kick_count != 0) begin
@@ -409,19 +551,30 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         end
 
         4'h6: begin
-            if (kick_count != 0)              // bump: firm tilt toward the center
-                target_pwm <= kick_up ? $signed({1'b0, 64'd150_000 + KICK_PWM})
-                                      : $signed({1'b0, 64'd150_000 - KICK_PWM});
-            else
-                target_pwm <= $signed(65'd150_000) + p_term + d_term;
-            NextState  <= 4'h7;
+            d_term    <= (d_in * $signed({1'b0, Kd_scaled})) >>> 8;
+            NextState <= 4'h7;
         end
 
-        4'h7: begin                       // clamp, remember error, check center(updated clamp)
-            if (kick_count != 0)                        pid_pwm_input <= target_pwm[63:0]; // bump: own range
-            else if (target_pwm > $signed(65'd160_000)) pid_pwm_input <= 64'd160_000;
-            else if (target_pwm < $signed(65'd140_000)) pid_pwm_input <= 64'd140_000;
-            else                                        pid_pwm_input <= target_pwm[63:0];
+        4'h7: begin
+            if (kick_count != 0)              // bump: firm tilt toward the center
+                target_pwm <= kick_up ? $signed({1'b0, LEVEL_PWM + KICK_PWM})
+                                      : $signed({1'b0, LEVEL_PWM - KICK_PWM});
+            else
+                target_pwm <= $signed({1'b0, LEVEL_PWM}) + p_term + i_term + d_term;
+            NextState  <= 4'h8;
+        end
+
+        4'h8: begin                       // clamp (updated clamp)
+            if (kick_count != 0)                        pwm_next <= target_pwm[63:0]; // bump: own range
+            else if (target_pwm > PWM_HI)               pwm_next <= LEVEL_PWM + PWM_SPAN;
+            else if (target_pwm < PWM_LO)               pwm_next <= LEVEL_PWM - PWM_SPAN;
+            else                                        pwm_next <= target_pwm[63:0];
+            NextState <= 4'h9;
+        end
+
+        4'h9: begin                       // output deadband, remember error, check center
+            if (kick_count != 0 || !smooth_on || pwm_step >= OUT_DEADBAND)
+                pid_pwm_input <= pwm_next;
 
             last_error <= error;
 
@@ -459,8 +612,16 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
             MAX_BOUND_TICKS  <= 32'd330600;
 
             pid_pwm_input    <= 64'd150_000;
+            pwm_next         <= 64'd150_000;
+            prev_diff        <= 33'sd0;
+            d_in             <= 33'sd0;
             last_error       <= 33'sd0;
             i_accumulator    <= 40'sd0;
+            i_term           <= 33'sd0;
+            i_adding         <= 1'b0;
+            i_holding        <= 1'b0;
+            i_capped         <= 1'b0;
+            target_pwm       <= 65'sd150_000;
             error            <= 33'sd0;
             Row              <= 8'd0;
             center           <= 1'b0;
@@ -469,6 +630,8 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
             ping_hist1       <= 32'd0;
             ping_hist2       <= 32'd0;
             last_pos         <= 32'd0;
+            ball_pos         <= 32'd0;
+            pos_used         <= 32'd0;
             pos_delta        <= 32'd0;
             stall_count      <= 5'd0;
             kick_count       <= 3'd0;
@@ -477,7 +640,11 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         
     end
 
-wire [63:0] active_internal_drive = (!calibration_done) ? calib_pwm_output : pid_pwm_input;
+// Status LEDs for testing the I term (see the issue #4 notes above)
+always @(posedge clk100)
+    LED <= {center, 2'b00, (kick_count != 0), i_capped & i_enable, i_holding, i_adding, i_enable};
+
+wire [63:0] active_internal_drive =(!calibration_done) ? calib_pwm_output : pid_pwm_input;
 wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_internal_drive;
 
 
@@ -506,7 +673,11 @@ wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_inte
     wire [31:0] drive_c = (drive < 32'd100_000) ? 32'd100_000 :
                           (drive > 32'd200_000) ? 32'd200_000 : drive;
 
-    wire signed [18:0] angle_diff = $signed({1'b0, drive_c[17:0]}) - 19'sd150_000;
+    // Registered so the PWM mux and clamp don't sit in front of the multiplier
+    // in one clock (this path missed 100 MHz timing by 0.08 ns otherwise)
+    reg signed [18:0] angle_diff = 19'sd0;
+    always @(posedge clk100)
+        angle_diff <= $signed({1'b0, drive_c[17:0]}) - 19'sd150_000;
 
     reg signed [34:0] angle = 35'sd0;      // signed degit to tenths of the degree
     reg        [13:0] angle_magnitude = 14'd0;
