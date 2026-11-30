@@ -147,10 +147,14 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     //    the PID take over again. sw[13] up turns the bump off.
     // ---------------------------------------------------------------
     localparam [32:0] CENTER_BAND   = 33'd8_700;  // 1.5 cm: close enough, no bump
-    localparam [31:0] STILL_TICKS   = 32'd1_740;  // moved < 0.3 cm in one sample = stuck
+    localparam [31:0] STILL_TICKS   = 32'd580;    // moved < 1 mm in one sample = stuck. A stuck ball reads
+                                                  // the exact same value every ping; 0.3 cm also caught a
+                                                  // ball slowing down to turn around and kicked it mid swing.
     localparam [4:0]  STALL_SAMPLES = 5'd8;       // 8 x 60 ms = ~0.5 s stuck before a bump
-    localparam [2:0]  KICK_SAMPLES  = 3'd2;       // bump lasts 2 x 60 ms
-    localparam [63:0] KICK_PWM      = 64'd8_000;  // bump tilt from level (inside the 140k-160k clamp)
+    localparam [2:0]  KICK_SAMPLES  = 3'd3;       // bump lasts 3 x 60 ms (~180 ms)
+    localparam [63:0] KICK_PWM      = 64'd20_000; // bump tilt from level: 130k or 170k. The bump skips the
+                                                  // 140k-160k PID clamp (8k inside it was too weak to move
+                                                  // the ball). Calibration already uses 120k-180k.
 
     reg [31:0] ping_hist0 = 0, ping_hist1 = 0, ping_hist2 = 0; // last 3 valid readings
     reg [31:0] ball_pos    = 0;  // filtered position
@@ -414,7 +418,8 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         end
 
         4'h7: begin                       // clamp, remember error, check center(updated clamp)
-            if (target_pwm > $signed(65'd160_000))      pid_pwm_input <= 64'd160_000;
+            if (kick_count != 0)                        pid_pwm_input <= target_pwm[63:0]; // bump: own range
+            else if (target_pwm > $signed(65'd160_000)) pid_pwm_input <= 64'd160_000;
             else if (target_pwm < $signed(65'd140_000)) pid_pwm_input <= 64'd140_000;
             else                                        pid_pwm_input <= target_pwm[63:0];
 
