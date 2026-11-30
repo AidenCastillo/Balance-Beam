@@ -100,7 +100,7 @@ text_actual  = ax3.text(0.05, 0.72, "", fontsize=11, color='royalblue', fontweig
 text_error   = ax3.text(0.05, 0.60, "", fontsize=11, color='darkviolet', fontweight='semibold')
 text_pwm     = ax3.text(0.05, 0.46, "", fontsize=11, color='forestgreen', fontweight='semibold')
 text_stage   = ax3.text(0.05, 0.30, "", fontsize=11, color='#d35400', fontweight='bold')
-text_note    = ax3.text(0.05, 0.14, "Hardware Override:\nSW[15] = Force Tilt Down\nCPU_RESETN = Re-Calibrate", fontsize=9.5, color='#7f8c8d')
+text_note    = ax3.text(0.05, 0.14, "Hardware Override:\nSW[15] = Analog Controller\nCenter Button = Re-Calibrate", fontsize=9.5, color='#7f8c8d')
 
 line_pos, = ax1.plot([], [], label='Ball Position (cm)', color='royalblue', lw=2)
 line_target, = ax1.plot([], [], label='Target Setpoint (cm)', color='firebrick', linestyle='--', lw=1.8)
