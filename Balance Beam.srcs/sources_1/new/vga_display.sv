@@ -141,3 +141,64 @@ module vga_display #(
         end
     end
 endmodule
+
+
+module vga_wrapper(
+    input  wire        clk100,
+    input  wire        rst_n,
+    input  wire        sample_trigger,
+    input  wire [31:0] echo_ticks,
+    input  wire [31:0] target_ticks,
+    output wire [3:0]  VGA_R,
+    output wire [3:0]  VGA_G,
+    output wire [3:0]  VGA_B,
+    output wire        VGA_HS,
+    output wire        VGA_VS
+);
+    wire pixel_clk, pixel_locked;
+    clk_wiz_0 pixel_clock (
+        .clk_in1(clk100), .reset(~rst_n),
+        .clk_out1(pixel_clk), .locked(pixel_locked)
+    );
+    (* ASYNC_REG = "TRUE" *) reg [1:0] video_reset = 2'b11;
+    always @(posedge pixel_clk or negedge pixel_locked) begin
+        if (!pixel_locked)
+            video_reset <= 2'b11;
+        else
+            video_reset <= {video_reset[0], 1'b0};
+    end
+
+    reg [63:0] sample_data = 0;
+    reg sample_request = 0;
+    reg sample_ack = 0;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] ack_sync = 0;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] request_sync = 0;
+    reg [63:0] pixel_sample = 0;
+    reg pixel_sample_valid = 0;
+
+    always @(posedge clk100) begin
+        ack_sync <= {ack_sync[0], sample_ack};
+        if (sample_trigger && ack_sync[1] == sample_request) begin
+            sample_data <= {echo_ticks, target_ticks};
+            sample_request <= ~sample_request;
+        end
+    end
+
+    always @(posedge pixel_clk) begin
+        request_sync <= {request_sync[0], sample_request};
+        if (request_sync[1] != sample_ack) begin
+            pixel_sample <= sample_data;
+            pixel_sample_valid <= 1'b1;
+            sample_ack <= request_sync[1];
+        end
+    end
+
+    vga_display video (
+        .pixel_clk(pixel_clk), .reset(video_reset[1]),
+        .sample_valid(pixel_sample_valid),
+        .echo_ticks(pixel_sample[63:32]), .target_ticks(pixel_sample[31:0]),
+        .red(VGA_R), .green(VGA_G), .blue(VGA_B),
+        .hsync(VGA_HS), .vsync(VGA_VS)
+    );
+
+endmodule

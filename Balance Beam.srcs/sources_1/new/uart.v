@@ -201,3 +201,162 @@ module uart_rx #(
         end
     end
 endmodule
+
+module uart_telemetry_link #(
+    parameter CLKS_PER_BIT = 10417 // 100 MHz / 9600 baud
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+
+    input  wire        rx_serial,
+    output wire        tx_serial,
+
+    input  wire        send_telemetry,
+    input  wire [3:0]  boot_state,
+    input  wire        calibration_done,
+    input  wire [31:0] echo_ticks,
+    input  wire [31:0] target_ticks,
+    input  wire [31:0] active_pwm,
+
+    output reg         target_valid = 1'b0,
+    output wire [31:0] target_ticks_out,
+
+    output reg kp_valid = 1'b0,
+    output reg ki_valid = 1'b0,
+    output reg kd_valid = 1'b0,
+    output wire [31:0] gain_out
+);
+    wire       rx_dv;
+    wire [7:0] rx_byte;
+    wire       tx_active;
+    wire       tx_done;
+
+    reg        tx_dv   = 1'b0;
+    reg [7:0]  tx_byte = 8'h00;
+
+    uart_rx #(.CLKS_PER_BIT(CLKS_PER_BIT)) u_rx (
+        .i_clk       (clk),
+        .i_rst_n     (rst_n),
+        .i_rx_serial (rx_serial),
+        .o_rx_dv     (rx_dv),
+        .o_rx_byte   (rx_byte)
+    );
+
+    uart_tx #(.CLKS_PER_BIT(CLKS_PER_BIT)) u_tx (
+        .i_clk       (clk),
+        .i_rst_n     (rst_n),
+        .i_tx_dv     (tx_dv),
+        .i_tx_byte   (tx_byte),
+        .o_tx_active (tx_active),
+        .o_tx_serial (tx_serial),
+        .o_tx_done   (tx_done)
+    );
+    localparam [1:0] RX_WAIT_SYNC = 2'd0,
+                     RX_HIGH_BYTE = 2'd1,
+                     RX_LOW_BYTE  = 2'd2;
+
+    reg [1:0] rx_state = RX_WAIT_SYNC;
+    reg [7:0] rx_cmd = 8'h00;
+    reg [15:0] rx_data = 16'd0;
+
+    // Scale 16-bit incoming value back up by 8 (<< 3) to match 100 MHz ticks
+    assign target_ticks_out = {13'd0, rx_data, 3'b000};
+    assign gain_out = {16'd0, rx_data};
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rx_state      <= RX_WAIT_SYNC;
+            rx_data       <= 16'd0;
+            rx_cmd        <= 8'h00;
+            target_valid  <= 1'b0;
+            kp_valid      <= 1'b0;
+            ki_valid      <= 1'b0;
+            kd_valid      <= 1'b0;
+        end else begin
+            target_valid <= 1'b0; // Single-cycle strobe
+            kp_valid     <= 1'b0;
+            ki_valid     <= 1'b0;
+            kd_valid     <= 1'b0;
+
+            if (rx_dv) begin
+                case (rx_state)
+                    RX_WAIT_SYNC: begin
+                        if (rx_byte == 8'h55 || rx_byte == 8'h56 || rx_byte == 8'h57 || rx_byte == 8'h58) begin
+                            rx_cmd   <= rx_byte;
+                            rx_state <= RX_HIGH_BYTE;
+                        end
+                    end
+
+                    RX_HIGH_BYTE: begin
+                        rx_data[15:8] <= rx_byte;
+                        rx_state      <= RX_LOW_BYTE;
+                    end
+
+                    RX_LOW_BYTE: begin
+                        rx_data[7:0] <= rx_byte;
+                        case (rx_cmd)
+                            8'h55: target_valid <= 1'b1;
+                            8'h56: kp_valid     <= 1'b1;
+                            8'h57: ki_valid     <= 1'b1;
+                            8'h58: kd_valid     <= 1'b1;
+                        endcase
+                        rx_state <= RX_WAIT_SYNC;
+                    end
+
+                    default: rx_state <= RX_WAIT_SYNC;
+                endcase
+            end
+        end
+    end
+    
+    localparam [3:0] TX_IDLE      = 4'd0,
+                     TX_SEND_B0   = 4'd1,
+                     TX_SEND_B7   = 4'd8,
+                     TX_WAIT_DONE = 4'd9;
+
+    reg [3:0]  tx_state  = TX_IDLE;
+    reg [63:0] tx_buffer = 64'd0;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            tx_state  <= TX_IDLE;
+            tx_dv     <= 1'b0;
+            tx_byte   <= 8'h00;
+            tx_buffer <= 64'd0;
+        end else begin
+            tx_dv <= 1'b0; // Single-cycle strobe
+
+            case (tx_state)
+                TX_IDLE: begin
+                    if (send_telemetry && !tx_active) begin
+                        tx_buffer <= {
+                            8'hAA,                                  // Byte 0: Sync Header
+                            {boot_state, calibration_done, 3'b000}, // Byte 1: Status Flags
+                            echo_ticks[18:3],                       // Bytes 2-3: Ball Ticks / 8
+                            target_ticks[18:3],                     // Bytes 4-5: Setpoint Ticks / 8
+                            active_pwm[17:2]                        // Bytes 6-7: Servo PWM / 4
+                        };
+                        tx_state <= TX_SEND_B0;
+                    end
+                end
+
+                4'd1, 4'd2, 4'd3, 4'd4, 4'd5, 4'd6, 4'd7, TX_SEND_B7: begin
+                    if (!tx_active && !tx_dv) begin
+                        tx_byte   <= tx_buffer[63:56];
+                        tx_dv     <= 1'b1;
+                        tx_buffer <= {tx_buffer[55:0], 8'h00};
+                        tx_state  <= tx_state + 4'd1;
+                    end
+                end
+
+                TX_WAIT_DONE: begin
+                    if (tx_done)
+                        tx_state <= TX_IDLE;
+                end
+
+                default: tx_state <= TX_IDLE;
+            endcase
+        end
+    end
+
+endmodule
