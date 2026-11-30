@@ -44,6 +44,36 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         .o_rx_byte   (w_rx_byte)
     );
 
+    // Test commands over the USB serial port (9600 baud, one ASCII byte each),
+    // so a laptop script can run tuning tests without anyone flipping switches.
+    // Nothing changes unless a command is received.
+    //   r / l   move the target 1 cm away from / toward the sensor (like BTNR/BTNL)
+    //   c       target back to center, buttons/sw[0] in charge again
+    //   b / n   breakaway I mode on / back to sw[7]
+    //   0 to 3  Kd select (like sw[9:8]),  k  back to sw[9:8]
+    //   4 to 7  Ki select (like sw[12:11]), j  back to sw[12:11]
+    reg       u_tgt = 0, u_brk = 0, u_kd_en = 0, u_ki_en = 0;
+    reg [1:0] u_kd = 0, u_ki = 0;
+    reg       rx_r = 0, rx_l = 0, rx_c = 0;
+    always @(posedge clk100) begin
+        rx_r <= 1'b0; rx_l <= 1'b0; rx_c <= 1'b0;
+        if (w_rx_dv) begin
+            case (w_rx_byte)
+                "r": begin rx_r <= 1'b1; u_tgt <= 1'b1; end
+                "l": begin rx_l <= 1'b1; u_tgt <= 1'b1; end
+                "c": begin rx_c <= 1'b1; u_tgt <= 1'b0; end
+                "b": u_brk <= 1'b1;
+                "n": u_brk <= 1'b0;
+                "0", "1", "2", "3": begin u_kd <= w_rx_byte[1:0]; u_kd_en <= 1'b1; end
+                "k": u_kd_en <= 1'b0;
+                "4", "5", "6", "7": begin u_ki <= w_rx_byte[1:0]; u_ki_en <= 1'b1; end
+                "j": u_ki_en <= 1'b0;
+                default: ;
+            endcase
+        end
+    end
+    wire [1:0] kd_sel = u_kd_en ? u_kd : sw[9:8];
+
     // (Streams 8-Byte Frame every 60ms / 16.6 Hz
     reg        r_tx_dv   = 1'b0;
     reg [7:0]  r_tx_byte = 8'h00;
@@ -183,9 +213,9 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     wire [31:0] Kp_scaled = 32'd030; // Equivalent to Kp = 0.25 (scaled by 256)
     // Kd picked with sw[9:8] so it can be tuned without a rebuild:
     // 00 = 90 (old value), 01 = 110, 10 = 130, 11 = 150 (all /256)
-    wire [31:0] Kd_scaled = (sw[9:8] == 2'd0) ? 32'd090 :
-                            (sw[9:8] == 2'd1) ? 32'd110 :
-                            (sw[9:8] == 2'd2) ? 32'd130 : 32'd150;
+    wire [31:0] Kd_scaled = (kd_sel == 2'd0) ? 32'd090 :
+                            (kd_sel == 2'd1) ? 32'd110 :
+                            (kd_sel == 2'd2) ? 32'd130 : 32'd150;
 
     reg signed [32:0] error;
     reg signed [64:0] p_term;
@@ -225,10 +255,20 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     localparam signed [32:0] I_CLEAR_BAND = 33'sd34_800; // 6 cm: farther than this, start over
     localparam [31:0]        I_MOVE_TICKS = 32'd2_900;   // moved > 0.5 cm in one sample = moving, hold
 
+    // Breakaway mode (sw[7] up). Logged: the ball sat 1 cm off for 2+ minutes
+    // with the I term pinned at its 2000 cap, so friction needs more than that
+    // to break. In this mode the cap is I_MAX_BRK, and the stored push drains
+    // the moment it has done its job: halved every sample the ball rolls faster
+    // than I_MOVE_TICKS, and cleared when the ball crosses the setpoint. So it
+    // can push hard to unstick the ball without carrying that push past center.
+    localparam integer       I_MAX_BRK    = 6_000;
+    localparam signed [39:0] I_ACC_BRK    = (I_MAX_BRK << I_SHIFT) / KI_BASE;
+    wire i_brk = sw[7] | u_brk;
+
     wire        i_enable  = sw[14];
-    wire [1:0]  ki_sel    = sw[12:11];
+    wire [1:0]  ki_sel    = u_ki_en ? u_ki : sw[12:11];
     wire [7:0]  Ki_scaled = KI_BASE << ki_sel;
-    wire signed [39:0] i_acc_lim = I_ACC_BASE >>> ki_sel;
+    wire signed [39:0] i_acc_lim = (i_brk ? I_ACC_BRK : I_ACC_BASE) >>> ki_sel;
 
     reg signed [39:0] i_accumulator;
     reg signed [32:0] i_term = 0;
@@ -287,6 +327,8 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     // rest and no added delay during a fast roll. sw[10] up turns this off too.
     localparam [31:0] POS_JUMP    = 32'd8_700; // 1.5 cm: real move, take it now
     reg  [31:0] pos_used = 0;   // position the controller uses
+    reg  [31:0] pos_jump_r = 0;
+    reg         pos_up     = 0;
     wire [31:0] pos_jump = (ball_pos > pos_used) ? (ball_pos - pos_used) : (pos_used - ball_pos);
 
     reg signed [32:0] prev_diff = 0;   // last sample's error change
@@ -315,16 +357,16 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
 
 
      always @(posedge clk100) begin
-     if (reset_pulse || !calibration_done || !toggle) begin
+     if (reset_pulse || !calibration_done || rx_c || !(toggle || u_tgt)) begin
             // BTNC pressed or still calibrating: original center target
             Modified_TICKS <= SETPOINT_TICKS;
        
         end // Changes midpoint location by 1cm
-        else if (btnr_press) begin
+        else if (btnr_press || rx_r) begin
             if (Modified_TICKS + 32'd5800 <= High)
                     Modified_TICKS <= Modified_TICKS +32'd5800;
                 end
-        else if (btnl_press) begin
+        else if (btnl_press || rx_l) begin
             if (Modified_TICKS >= Low + 32'd5800)
                 Modified_TICKS <= Modified_TICKS - 32'd5800;
         end
@@ -478,12 +520,18 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
         end
 
         4'hA: begin                       // step filter (see "Sensor step flicker" above)
-            if (!smooth_on || pos_jump > POS_JUMP)
+            pos_jump_r <= pos_jump;       // registered so timing passes
+            pos_up     <= (ball_pos > pos_used);
+            NextState  <= 4'hC;
+        end
+
+        4'hC: begin
+            if (!smooth_on || pos_jump_r > POS_JUMP)
                 pos_used <= ball_pos;
-            else if (ball_pos > pos_used)
-                pos_used <= pos_used + (pos_jump >> 2);
+            else if (pos_up)
+                pos_used <= pos_used + (pos_jump_r >> 2);
             else
-                pos_used <= pos_used - (pos_jump >> 2);
+                pos_used <= pos_used - (pos_jump_r >> 2);
             NextState <= 4'hB;
         end
 
@@ -502,8 +550,13 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
             // Integral (issue #4). target_pwm still holds last sample's output here.
             i_adding  <= 1'b0;
             i_holding <= 1'b0;
-            if (!i_enable || abs_error > I_CLEAR_BAND) begin
-                i_accumulator <= 40'sd0;                       // off or far away: start over
+            if (!i_enable || abs_error > I_CLEAR_BAND
+                || (i_brk && error[32] != last_error[32])) begin
+                i_accumulator <= 40'sd0;                       // off, far away, or (breakaway) crossed
+            end
+            else if (i_brk && pos_delta > I_MOVE_TICKS) begin
+                i_accumulator <= i_accumulator >>> 1;          // breakaway: it's rolling, drain fast
+                i_holding     <= 1'b1;
             end
             else if (kick_count != 0                               // bump is driving the beam
                      || abs_error > I_BAND                         // not close enough yet
@@ -645,7 +698,11 @@ always @(posedge clk100)
     LED <= {center, 2'b00, (kick_count != 0), i_capped & i_enable, i_holding, i_adding, i_enable};
 
 wire [63:0] active_internal_drive =(!calibration_done) ? calib_pwm_output : pid_pwm_input;
-wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_internal_drive;
+// Manual mode (sw[15] up): sw[6:1] set the servo directly over the full 1 ms to
+// 2 ms range, 100,000 + sw[6:1] * 1587 (all down = 1.0 ms, all up = ~2.0 ms).
+// The display shows the raw ping echo count in hex while in this mode.
+wire [63:0] manual_pwm = 64'd100_000 + sw[6:1] * 64'd1587;
+wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? manual_pwm : active_internal_drive;
 
 
 
@@ -713,7 +770,9 @@ wire [63:0] multiplexed_pwm_input = (sw[15] == 1'b1) ? 64'd120_000 : active_inte
 
 //DP_MASK adds the decimal point for degrees
     // Left 4 digits show angle, Right 4 shows position 
-    SSEG #(.DP_MASK(8'b0010_0010)) IN106 (seg,disp,clk100,display_num);
+    // sw[15] up: show the echo count (10 ns ticks of the last valid ping) in hex
+    wire [31:0] display_sel = sw[15] ? distance_ticks : display_num;
+    SSEG #(.DP_MASK(8'b0010_0010)) IN106 (seg,disp,clk100,display_sel,sw[15]);
         
 
 endmodule
@@ -749,9 +808,10 @@ module PWM_Gen(clk100, Input, PWM_Pulse);
     end
 endmodule
 
-module SSEG (seg,disp,clk100,BCD);
+module SSEG (seg,disp,clk100,BCD,HEX);
     input wire clk100;
     input wire [31:0] BCD;
+    input wire HEX;        // 1 = show all 8 digits as hex (A-F), no decimal points
     output reg [7:0]seg;
     output reg [7:0] disp;
     parameter DP_MASK = 8'h00;
@@ -780,8 +840,12 @@ module SSEG (seg,disp,clk100,BCD);
             4'h7: seg[6:0] = 7'b1111000;
             4'h8: seg[6:0] = 7'b0000000;
             4'h9: seg[6:0] = 7'b0010000;
-            4'hE: seg[6:0] = 7'b0111111;    // '-'
-            default: seg[6:0] = 7'b1111111; // blank
+            4'hA: seg[6:0] = HEX ? 7'b0001000 : 7'b1111111;
+            4'hB: seg[6:0] = HEX ? 7'b0000011 : 7'b1111111;
+            4'hC: seg[6:0] = HEX ? 7'b1000110 : 7'b1111111;
+            4'hD: seg[6:0] = HEX ? 7'b0100001 : 7'b1111111;
+            4'hE: seg[6:0] = HEX ? 7'b0000110 : 7'b0111111;    // 'E' in hex, '-' otherwise
+            default: seg[6:0] = HEX ? 7'b0001110 : 7'b1111111; // 'F' in hex, blank otherwise
         endcase
         end
 
@@ -789,7 +853,7 @@ always @(posedge Clk_Multi) begin
         Location <= Location + 1;
         disp   <= ~(8'b1 << Location[2:0]);
         Digit  <= BCD[{Location[2:0],2'b00} +: 4];
-        seg[7] <= ~DP_MASK[Location[2:0]];   // active-low DP
+        seg[7] <= HEX | ~DP_MASK[Location[2:0]];   // active-low DP, off in hex mode
     end
 endmodule
 
