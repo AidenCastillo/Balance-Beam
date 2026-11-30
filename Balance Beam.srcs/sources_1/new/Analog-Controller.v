@@ -12,14 +12,14 @@
 //              1 = rest position is frozen (stick is live)
 //////////////////////////////////////////////////////////////////////////////////
 module analog_stick #(
-    parameter [11:0]        Center = 12'd930,   // fixed rest value of the stick (ADC counts)
-    parameter               AUTO_CENTER    = 1'b0,      // 0 = use CENTER_DEFAULT always, 1 = re-capture while hold_center = 0
-    parameter [11:0]        Deadzone       = 12'd40,    // ignore wobble around center (ADC counts)
-    parameter signed [17:0] Stick_Max      = 18'sd40000,// max PWM offset in clk ticks
-    parameter signed [17:0] Gain_Pos     = 18'sd20,   // gain when reading is above center (left travel, ~1520 counts)
-    parameter signed [17:0] Gain_neg     = 18'sd32,   // gain when reading is below center (right travel, ~930 counts)
-    parameter               Opposite_dir        = 1'b0,      // 1 = flip direction
-    parameter [31:0]        PWM_CENTER     = 32'd157_000// 1.5 ms pulse at 100 MHz Up by 7000 tick because Beam wouldn't center properly
+    parameter [11:0]        Center       = 12'd1689,  // True rest value (~0.4125V on 1.0V XADC)
+    parameter               AUTO_CENTER  = 1'b1,      // 1 = capture rest value while hold_center = 0
+    parameter [11:0]        Deadzone     = 12'd60,    // Ignore small ADC noise around rest
+    parameter signed [17:0] Stick_Max    = 18'sd30000,// Max PWM offset in clk ticks
+    parameter signed [17:0] Gain_Pos     = 18'sd20,   // Gain above center
+    parameter signed [17:0] Gain_neg     = 18'sd20,   // Gain below center
+    parameter               Opposite_dir = 1'b1,      // 1 = compensates for swapped B16(N)/B17(P) in .xdc
+    parameter [31:0]        PWM_CENTER   = 32'd150_000// Matches BBa.v level beam center (1.5 ms)
 )(
     input  wire        clk100,
     input  wire        hold_center,   // connect to sw[15]
@@ -35,24 +35,38 @@ module analog_stick #(
     wire [15:0] xadc_output;
     wire        xadc_ready;
     wire        xadc_eoc;
+    wire [15:0] aux_p = {13'b0, vauxp, 2'b0}; // VAUXP2
+    wire [15:0] aux_n = {13'b0, vauxn, 2'b0}; // VAUXN2
 
-    xadc_wiz_0 XADC_INST (
-        .daddr_in    (7'h12),          // VAUX2 result register
-        .dclk_in     (clk100),
-        .den_in      (xadc_eoc),
-        .di_in       (16'h0000),
-        .dwe_in      (1'b0),
-        .vauxp2      (vauxp),
-        .vauxn2      (vauxn),
-        .busy_out    (),
-        .channel_out (),
-        .do_out      (xadc_output),
-        .drdy_out    (xadc_ready),
-        .eoc_out     (xadc_eoc),
-        .eos_out     (),
-        .vp_in       (1'b0),
-        .vn_in       (1'b0),
-        .reset_in    (1'b0)
+    XADC #(
+        .INIT_40(16'h0012), // Continuous sampling on VAUX2 (channel 18)
+        .INIT_41(16'h3100), // Single-channel mode, alarms disabled
+        .INIT_42(16'h0400)  // ADCCLK = clk100 / 4 = 25 MHz
+    ) XADC_INST (
+        .DADDR       (7'h12),
+        .DCLK        (clk100),
+        .DEN         (xadc_eoc),
+        .DI          (16'h0000),
+        .DWE         (1'b0),
+        .RESET       (1'b0),
+        .VAUXP       (aux_p),
+        .VAUXN       (aux_n),
+        .VP          (1'b0),
+        .VN          (1'b0),
+        .DO          (xadc_output),
+        .DRDY        (xadc_ready),
+        .EOC         (xadc_eoc),
+        .EOS         (),
+        .BUSY        (),
+        .CHANNEL     (),
+        .OT          (),
+        .ALM         (),
+        .JTAGBUSY    (),
+        .JTAGLOCKED  (),
+        .JTAGMODIFIED(),
+        .MUXADDR     (),
+        .CONVST      (1'b0),
+        .CONVSTCLK   (1'b0)
     );
 
     always @(posedge clk100)
