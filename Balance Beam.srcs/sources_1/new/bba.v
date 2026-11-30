@@ -135,6 +135,36 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
     reg [7:0] Row_counter = 8'd10; // Amount of movement needed to set the ball midpoint
     reg center = 0; // ball Midpoint
     reg [7:0] Row = 0;
+
+    // ---------------------------------------------------------------
+    // Issue #5: ball sometimes stops off-center
+    // Near the center the P term is too small to beat the ball's static
+    // friction, so the ball can sit still a few cm away and nothing moves it.
+    // 1) Better readings: median of the last 3 valid pings, so one bad echo
+    //    can't jerk the beam or spike the D term.
+    // 2) Bump: if the ball stays still outside CENTER_BAND for ~0.5 s, tilt the
+    //    beam firmly toward the center for ~120 ms to break it loose, then let
+    //    the PID take over again. sw[13] up turns the bump off.
+    // ---------------------------------------------------------------
+    localparam [32:0] CENTER_BAND   = 33'd8_700;  // 1.5 cm: close enough, no bump
+    localparam [31:0] STILL_TICKS   = 32'd1_740;  // moved < 0.3 cm in one sample = stuck
+    localparam [4:0]  STALL_SAMPLES = 5'd8;       // 8 x 60 ms = ~0.5 s stuck before a bump
+    localparam [2:0]  KICK_SAMPLES  = 3'd2;       // bump lasts 2 x 60 ms
+    localparam [63:0] KICK_PWM      = 64'd8_000;  // bump tilt from level (inside the 140k-160k clamp)
+
+    reg [31:0] ping_hist0 = 0, ping_hist1 = 0, ping_hist2 = 0; // last 3 valid readings
+    reg [31:0] ball_pos    = 0;  // filtered position
+    reg [31:0] last_pos    = 0;
+    reg [31:0] pos_delta   = 0;  // how far the ball moved since the last sample
+    reg [4:0]  stall_count = 0;
+    reg [2:0]  kick_count  = 0;
+    reg        kick_up     = 0;  // 1 = higher PWM (ball rolls away from the sensor)
+
+    function [31:0] median3;
+        input [31:0] a, b, c;
+        median3 = (a > b) ? ((b > c) ? b : ((a > c) ? c : a))
+                          : ((a > c) ? a : ((b > c) ? c : b));
+    endfunction
     
     
 
@@ -335,9 +365,12 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
             else NextState <= 4'h3;
       
         // ---- Extra cases to keep the ball to be measuring----
-        4'h3: begin                       // error = setpoint - position
+        4'h3: begin                       // error = setpoint - filtered position
             if (RPeriod > MIN && RPeriod < MAX) begin
-                error <= $signed({1'b0, Modified_TICKS}) - $signed({1'b0, RPeriod});
+                ball_pos  = median3(ping_hist0, ping_hist1, ping_hist2);
+                error     <= $signed({1'b0, Modified_TICKS}) - $signed({1'b0, ball_pos});
+                pos_delta <= (ball_pos > last_pos) ? (ball_pos - last_pos) : (last_pos - ball_pos);
+                last_pos  <= ball_pos;
                 NextState <= 4'h4;
             end
             else NextState <= 4'h0;       // Error:re-measure entirely
@@ -352,11 +385,31 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
 
         4'h5: begin
             d_term    <= (error_diff * $signed({1'b0, Kd_scaled})) >>> 8;
+
+            // Stuck-ball detection for the bump
+            if (kick_count != 0) begin
+                kick_count  <= kick_count - 3'd1;
+                stall_count <= 5'd0;
+            end
+            else if (!sw[13] && total_err > $signed(CENTER_BAND) && pos_delta < STILL_TICKS) begin
+                if (stall_count >= STALL_SAMPLES - 5'd1) begin
+                    stall_count <= 5'd0;
+                    kick_count  <= KICK_SAMPLES;
+                    kick_up     <= ~error[32];   // ball too close to sensor -> roll it away
+                end
+                else stall_count <= stall_count + 5'd1;
+            end
+            else stall_count <= 5'd0;
+
             NextState <= 4'h6;
         end
 
         4'h6: begin
-            target_pwm <= $signed(65'd150_000) + p_term + d_term;
+            if (kick_count != 0)              // bump: firm tilt toward the center
+                target_pwm <= kick_up ? $signed({1'b0, 64'd150_000 + KICK_PWM})
+                                      : $signed({1'b0, 64'd150_000 - KICK_PWM});
+            else
+                target_pwm <= $signed(65'd150_000) + p_term + d_term;
             NextState  <= 4'h7;
         end
 
@@ -378,6 +431,14 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
 
         default: NextState <= 4'h0;
         endcase
+
+        // Keep the last 3 valid readings for the median filter (also during
+        // calibration, so the filter is already full when control starts)
+        if (State == 4'h2 && RPeriod > MIN && RPeriod < MAX) begin
+            ping_hist2 <= ping_hist1;
+            ping_hist1 <= ping_hist0;
+            ping_hist0 <= RPeriod;
+        end
         //Resets entire ball location along with the changed values
         if (reset_pulse) begin
             NextState        <= 4'h0;
@@ -398,6 +459,14 @@ module BBa(clk100,sw,seg,disp,PWM,Trig,Echo, btnc, btnl,btnr, UART_TXD, UART_TXD
             error            <= 33'sd0;
             Row              <= 8'd0;
             center           <= 1'b0;
+
+            ping_hist0       <= 32'd0;
+            ping_hist1       <= 32'd0;
+            ping_hist2       <= 32'd0;
+            last_pos         <= 32'd0;
+            pos_delta        <= 32'd0;
+            stall_count      <= 5'd0;
+            kick_count       <= 3'd0;
         end
          
         
