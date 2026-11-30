@@ -76,6 +76,17 @@ module BBa(
     reg [31:0] MIN_DIST_TICKS = SAFE_MIN_TICKS;   // Fallback: ~2cm in clock cycles (2 * 5800) (TICKS were measured  by another an extra 10)
     reg [31:0] MAX_BOUND_TICKS = SAFE_MAX_TICKS; // Fallback: ~57cm in clock cycles (57 * 5800)
     reg [31:0] Modified_TICKS = SETPOINT_TICKS;
+
+    // Oscillation Mode Settings (Controlled by sw[14])
+    localparam [31:0] OSC_MIN_TICKS   = 32'd58000;   // 10.0 cm (10 * 5800)
+    localparam [31:0] OSC_MAX_TICKS   = 32'd284200;  // 49.0 cm (49 * 5800)
+    localparam [31:0] OSC_STEP_TICKS  = 32'd464;     // 0.08 cm step per update
+    localparam [31:0] OSC_UPDATE_DIV  = 32'd1_000_000; // 10 ms per step (8.0 cm/sec)
+
+
+    reg [31:0] osc_timer = 32'd0;
+    reg        osc_dir   = 1'b1; // 1 = moving up (far), 0 = moving down (near)
+
     
     // Ball movement
     reg [7:0] Row_counter = 8'd10; // Amount of movement needed to set the ball midpoint
@@ -118,7 +129,7 @@ module BBa(
     
     //Analog Controller
     wire [11:0] x_axis;
-wire [31:0] stick_pwm;
+    wire [31:0] stick_pwm;
 
     analog_stick STICK (
         .clk100      (clk100),
@@ -200,6 +211,31 @@ wire [31:0] stick_pwm;
         if (reset_pulse || !calibration_done) begin
             // BTNC pressed or still calibrating: original center target
             Modified_TICKS <= SETPOINT_TICKS;
+        end
+        else if (sw[14]) begin
+            // Oscillating Target Mode
+            if (osc_timer >= OSC_UPDATE_DIV) begin
+                osc_timer <= 32'd0;
+                if (osc_dir) begin
+                    // Sweeping up toward far end
+                    if (Modified_TICKS + OSC_STEP_TICKS >= OSC_MAX_TICKS) begin
+                        Modified_TICKS <= OSC_MAX_TICKS;
+                        osc_dir        <= 1'b0;
+                    end else begin
+                        Modified_TICKS <= Modified_TICKS + OSC_STEP_TICKS;
+                    end
+                end else begin
+                    // Sweeping down toward near end
+                    if (Modified_TICKS <= OSC_MIN_TICKS + OSC_STEP_TICKS) begin
+                        Modified_TICKS <= OSC_MIN_TICKS;
+                        osc_dir        <= 1'b1;
+                    end else begin
+                        Modified_TICKS <= Modified_TICKS - OSC_STEP_TICKS;
+                    end
+                end
+            end else begin
+                osc_timer <= osc_timer + 32'd1;
+            end
         end
         else if (uart_set_target) begin
             if (uart_target_ticks < MIN_DIST_TICKS)
